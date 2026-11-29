@@ -37,6 +37,9 @@ pub(crate) enum What {
     /// A store (the instruction at `a`) was done beside the guard of block
     /// `b`.
     Stored = 10,
+    /// A write fault opened block `a` without the guards' lock; b: other views
+    /// told as written; c: nanoseconds.
+    Unlocked = 11,
 }
 
 #[repr(C)]
