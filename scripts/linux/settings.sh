@@ -37,6 +37,9 @@
 # Renderer port 1 with its heap given to the card as a dma-buf, its clamps in one pass: ~58 -> ~51 ms standing.
 # Needs patches/wine and patches/vkd3d-proton (see patches/README.md); without them set VICTORY_PORT_CONSTANTS=0.
 : "${VICTORY_PORT_CONSTANTS:=1}" "${VICTORY_PORT_SECTION:=1}" "${VICTORY_PORT_CONSTANTS_ORDER_BATCH:=1}"
+# Windows outside buffers in Resizable BAR VRAM: the house 47.9-49.3 ms a frame vs 52-55 on an RX 9070 XT.
+# Needs Resizable BAR; windows go there only while the VRAM budget has room. 0 turns it off.
+: "${VICTORY_WINDOWS_BAR_MB:=2048}"
 
 # Left off on purpose (measured here; see docs/linux-wine.md):
 #   VICTORY_PORT_GUARD=1, VICTORY_PORT_JOURNAL=1        plastic-looking clothes, waxy skin
