@@ -62,6 +62,9 @@ Port 1 (`VICTORY_PORT_CONSTANTS=1`) needs the patched Wine and vkd3d-proton; wit
 | `VICTORY_TABLED_LEVELS=0` | The old rule that left some textures' larger levels unfilled: coloured noise on faces, arms and tattoos (MTrv0/VIctory-AMD-UM). Leave unset. |
 | `VICTORY_ROOT_REACH_KB=0` | The old rule that read zeros past a 4 MiB line: vehicles with black paint or missing panels (MTrv0/VIctory-AMD-UM). Leave unset. |
 | `VICTORY_STALE_TEXTURES=start` | The old rule that left some flags, walls and clothes black (MTrv0/VIctory-AMD-UM). Leave unset. |
+| `VICTORY_FAULT_UNLOCKED` (on unless `0`; off with `VICTORY_PORT_GUARD`) | Write faults open a guarded block without the guards' lock (hand port of trustno1-coder/VIctory-NVIDIA `3f550568`, `f5bde6b5`, `e29efec1`, `843f9de6`, `7fcac7f1`). Guard-lock waits halved (~140 to ~67 ms a frame, all threads); the frame itself unchanged (~50 ms): each fault still costs ~87 us under Wine. |
+| `VICTORY_WINDOWS_BAR_MB=2048` (default in `settings.sh`) | Windows into the card's memory through Resizable BAR. Needs Resizable BAR on. No gain shown yet (same frame time as without it at the same draw count); an A/B at one spot is still to do. |
+| Host: transparent huge pages `always` (`echo always > /sys/kernel/mm/transparent_hugepage/enabled`, then `sysctl vm.compact_memory=1`; as root, before the run; lost at reboot) | About 0.9 GiB of the layer's own memory on 2 MiB pages; a standing frame ~50 to ~45 ms (one run each, neonbyte1/VIctory#163). Faster khugepaged merging added nothing. The title's memory is shared memory and stays on 4 KiB pages. |
 | `GAMESCOPE_MODE=windowed\|borderless\|fullscreen`, `GAMESCOPE_OUT_W/H` | Window mode and size (`run.sh`). Super+F toggles fullscreen. |
 
 Leave these off: `VICTORY_SUBMIT_FRAMES=2` (waxy faces, no gain), `VICTORY_PORT_GUARD` and
