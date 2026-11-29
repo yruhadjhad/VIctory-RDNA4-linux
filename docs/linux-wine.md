@@ -88,4 +88,7 @@ The commits name their sources. The main ones: avatarmanz/VIctory-7900XTX and Be
 (the base and RX 9070 XT fixes), avatarmanz/VIctory-7900XTX#200 (Wine's missing memory query), #437 (plant
 pop-in), #438 (batched clamps), Belobug/VIctory-Belobug-AMD#477 and #546, maren-halv/VIctory-Fast `79a92c7`
 and `7da8eb5`, Slaktarn700/SlaktarnVI `e5b0dc81` (frame generation), MTrv0/VIctory-AMD-UM `0074263a`
-(stale texture slots), HansKristian-Work/dxil-spirv `694cc674`.
+(stale texture slots), `d694e3f9` (prelude pool), MTrv0/VIctory-AMD-UM#1 (descriptor slabs),
+trustno1-coder/VIctory-NVIDIA#996 and #1183 (black sand and seabed near the player), #58 (a leak of placed
+views), part of #1038, Marvisak/VIctory#3556 (wave32 lane masks on AMD's 64-lane pixel waves: bands on
+window glass), HansKristian-Work/dxil-spirv `694cc674`.

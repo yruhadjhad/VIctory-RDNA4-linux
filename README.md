@@ -79,6 +79,10 @@ from elsewhere name the commit and its author.
   UI-layer split (`e5b0dc81`); **[MTrv0/VIctory-AMD-UM](https://github.com/MTrv0/VIctory-AMD-UM)**: stale
   texture slots brought up to date (`0074263a`); **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**:
   the lighting settings.
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**: invismann's mesh-record fix (#996)
+  and seabed-dev's page-table fix (#1183) for the black sand, regiumlepidi's placed-view leak fix (#58, from
+  project-flamingo and Vice-Tay), the large write-watched allocations of #1038; **kilolimaVI**: wave32 lane masks on
+  64-lane AMD waves (Marvisak/VIctory#3556).
 - **[maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast)**: watch-journal and heap-pass
   changes (`79a92c7`, `7da8eb5`).
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
