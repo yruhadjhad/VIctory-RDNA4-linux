@@ -2513,55 +2513,23 @@ impl<'a> Lower<'a> {
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
+        // Two console waves in one host wave (a wave32 program on a 64-lane
+        // host wave, see [`Lower::host_half`]): each half reduces its own
+        // (Marvisak/VIctory#3556, 4f4e98d9).
+        let r = match self.host_half() {
+            Some(upper) => {
+                let id = self.s.m.i32(ident);
+                let id = if float { self.as_float(id) } else { id };
+                let lo = self.s.m.select(c, upper, id, arg);
+                let hi = self.s.m.select(c, upper, arg, id);
+                let lo = self.wave_reduce(op, prefix, lo, float)?;
+                let hi = self.wave_reduce(op, prefix, hi, float)?;
+                self.s.m.select(c, upper, hi, lo)
+            }
+            None => self.wave_reduce(op, prefix, arg, float)?,
+        };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
-        let r = match (op, prefix) {
-            (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
-                let r = self.s.op(
-                    c,
-                    &format!("wavePrefixOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    121,
-                    &[arg, k0, k1],
-                );
-                if inclusive {
-                    self.s.m.bin(c, Bin::Add, r, arg)
-                } else {
-                    r
-                }
-            }
-            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
-            (Op::Or | Op::And | Op::Xor, None) => {
-                let k = self.s.m.i8(match op {
-                    Op::And => 0,
-                    Op::Or => 1,
-                    _ => 2,
-                });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
-            }
-            (_, None) => {
-                let (code, unsigned) = match op {
-                    Op::AddU => (0, 1),
-                    Op::AddF => (0, 0),
-                    Op::MinU => (2, 1),
-                    Op::MaxU => (3, 1),
-                    Op::MinI | Op::MinF => (2, 0),
-                    _ => (3, 0),
-                };
-                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
-                    c,
-                    &format!("waveActiveOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    119,
-                    &[arg, k, u],
-                )
-            }
-        };
         // two host waves of 32 hold the console's 64 lanes: their results combine
         let r = if self.local || self.exchange.as_ref().is_some_and(|e| e.1) {
             // this host wave's own result (and prefix): each wave on its own, or a group of
@@ -5504,6 +5472,65 @@ impl<'a> Lower<'a> {
     /// leave them out. Once only helper lanes are left in such a loop none of them ever matched:
     /// they ran to the iteration limit, and left with no sample for their quad's derivatives,
     /// along every triangle's edges (upstream #908, the fix of #1733 for this tree's form).
+    /// The DXIL wave operation for a whole-wave section's `op` (a prefix
+    /// when `prefix` says whether it is inclusive) over the host's active
+    /// lanes' `arg` (Marvisak/VIctory#3556, 4f4e98d9).
+    fn wave_reduce(&mut self, op: super::wave::Op, prefix: Option<bool>, arg: V, float: bool) -> Result<V, Why> {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let ty = if float { f32t } else { i32t };
+        let sfx = if float { "f32" } else { "i32" };
+        use super::wave::Op;
+        Ok(match (op, prefix) {
+
+            (Op::AddU | Op::AddF, Some(inclusive)) => {
+                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let r = self.s.op(
+                    c,
+                    &format!("wavePrefixOp.{sfx}"),
+                    Attr::NoUnwind,
+                    ty,
+                    121,
+                    &[arg, k0, k1],
+                );
+                if inclusive {
+                    self.s.m.bin(c, Bin::Add, r, arg)
+                } else {
+                    r
+                }
+            }
+            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+            (Op::Or | Op::And | Op::Xor, None) => {
+                let k = self.s.m.i8(match op {
+                    Op::And => 0,
+                    Op::Or => 1,
+                    _ => 2,
+                });
+                self.s
+                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+            }
+            (_, None) => {
+                let (code, unsigned) = match op {
+                    Op::AddU => (0, 1),
+                    Op::AddF => (0, 0),
+                    Op::MinU => (2, 1),
+                    Op::MaxU => (3, 1),
+                    Op::MinI | Op::MinF => (2, 0),
+                    _ => (3, 0),
+                };
+                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                self.s.op(
+                    c,
+                    &format!("waveActiveOp.{sfx}"),
+                    Attr::NoUnwind,
+                    ty,
+                    119,
+                    &[arg, k, u],
+                )
+            }
+        })
+    }
+
     fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
         let (first, any) = self.first_live_lane(x, guard);
         if !self.s.pixel || !super::helper_own() {
@@ -5525,7 +5552,24 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
-        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        // With masks split by halves (a wave32 program on a 64-lane host
+        // wave, see [`Lower::host_half`]): the first active lane of this
+        // lane's half, as two console waves would read it
+        // (Marvisak/VIctory#3556, 2445a0c9).
+        let first = if let Some(upper) = self.host_half() {
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let on = self.s.m.bool(true);
+            let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+            let half = self.s.m.select(c, upper, hi, lo);
+            let low = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half]);
+            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+            let base = self.s.m.select(c, upper, k32, z);
+            let lane = self.s.m.bin(c, Bin::Add, low, base);
+            self.read_lane(x, lane)
+        } else {
+            self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x])
+        };
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
