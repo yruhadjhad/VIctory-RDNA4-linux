@@ -3903,8 +3903,8 @@ fn relay_worker() {
                 }
                 // SAFETY: event is owned by this relay thread.
                 let wait_result = unsafe { WaitForSingleObject(event, INFINITE) };
-                if wait_result != 0 {
-                    fail(format_args!("waiting for submission fence {target} in relay failed ({wait_result:#x})"));
+                if wait_result.0 != 0 {
+                    fail(format_args!("waiting for submission fence {target} in relay failed ({wait_result.0:#x})"));
                 }
                 // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { host.fence.GetCompletedValue() };
@@ -5833,8 +5833,8 @@ impl Host {
                 let _card = crate::timeline::card_wait(Some(*submitted));
                 // SAFETY: the event is owned by this Host.
                 let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
-                if wait_result != 0 {
-                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({wait_result:#x})"));
+                if wait_result.0 != 0 {
+                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({wait_result.0:#x})"));
                 }
                 // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { self.fence.GetCompletedValue() };
@@ -6340,8 +6340,8 @@ impl Host {
             let _card = crate::timeline::card_wait(Some(*submitted));
             // SAFETY: the event is owned by this Host.
             let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
-            if wait_result != 0 {
-                fail(format_args!("waiting for host submission fence {} failed ({wait_result:#x})", *submitted));
+            if wait_result.0 != 0 {
+                fail(format_args!("waiting for host submission fence {} failed ({wait_result.0:#x})", *submitted));
             }
             // SAFETY: a plain query of the host-owned fence.
             let completed = unsafe { self.fence.GetCompletedValue() };
