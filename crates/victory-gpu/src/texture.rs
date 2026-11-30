@@ -1091,7 +1091,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         });
         let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed COM pointer; the host list retains the buffer until its fence retires.
+            // Owned temporary COM reference; CopyLocation releases it after recording.
             pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
