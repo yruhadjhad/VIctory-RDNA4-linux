@@ -78,11 +78,17 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
+struct RetiredAt {
+    submission: u64,
+    frame: u64,
+    object: Retired,
+}
+
+static RETIRED: [Mutex<std::collections::VecDeque<RetiredAt>>; 16] =
     [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
 
 /// The calling thread's part of [`RETIRED`].
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
+fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<RetiredAt>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
@@ -591,57 +597,133 @@ pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let frame = crate::frame::current();
+    if bury_lag() == 0
+        && bury_frames() == 0
+        && started <= FINISHED.load(Ordering::Acquire)
+    {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Any(Box::new(object))));
+    retired().push_back(RetiredAt {
+        submission: started,
+        frame,
+        object: Retired::Any(Box::new(object)),
+    });
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let frame = crate::frame::current();
+    if bury_lag() == 0
+        && bury_frames() == 0
+        && started <= FINISHED.load(Ordering::Acquire)
+    {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
+    retired().push_back(RetiredAt {
+        submission: started,
+        frame,
+        object: Retired::Resource(object),
+    });
 }
 
-/// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+/// Additional submission-count delay after the fence has completed.
+/// Defaults to zero because the explicit two-frame grace period below now
+/// provides a bounded lifetime cushion without tying retention to how many
+/// submissions happen to be recorded per frame. Set `VICTORY_BURY_LAG` to
+/// restore an additional submission delay for diagnosis.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var("VICTORY_BURY_LAG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Number of complete frames to retain objects after their last possible
+/// submission has completed. The default N+2 policy is shared by native
+/// Windows and Wine/Proton; zero disables only this additional grace period.
+fn bury_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_BURY_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn retired_ready(
+    submission: u64,
+    frame: u64,
+    finished: u64,
+    current_frame: u64,
+    submission_lag: u64,
+    frame_lag: u64,
+) -> bool {
+    submission <= finished.saturating_sub(submission_lag)
+        && current_frame.saturating_sub(frame) >= frame_lag
+}
+
+/// Drops retired objects only after both conditions hold: every possibly
+/// using submission has completed (plus any configured submission lag), and
+/// the N+2 frame grace period has elapsed. The two clocks are independent:
+/// a high submission rate cannot accidentally shorten the frame delay.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let current_frame = crate::frame::current();
+    let submission_lag = bury_lag();
+    let frame_lag = bury_frames();
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
+        let done: Vec<RetiredAt> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+            let n = retired
+                .iter()
+                .take_while(|entry| {
+                    retired_ready(
+                        entry.submission,
+                        entry.frame,
+                        finished,
+                        current_frame,
+                        submission_lag,
+                        frame_lag,
+                    )
+                })
+                .count();
             if n == 0 {
                 continue;
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        drop(done.into_iter().map(|entry| entry.object).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod retired_lifetime_tests {
+    use super::retired_ready;
+
+    #[test]
+    fn retirement_requires_both_fence_and_two_frame_grace() {
+        assert!(!retired_ready(10, 100, 20, 101, 0, 2), "only one frame elapsed");
+        assert!(!retired_ready(10, 100, 9, 103, 0, 2), "fence is not complete");
+        assert!(retired_ready(10, 100, 10, 102, 0, 2));
+        assert!(!retired_ready(10, 100, 20, 102, 2, 2), "extra submission lag remains");
+        assert!(retired_ready(10, 100, 20, 104, 2, 2));
+    }
+
+    #[test]
+    fn frame_counter_saturates_before_first_frame() {
+        assert!(!retired_ready(0, 5, 0, 0, 0, 2));
     }
 }
 
