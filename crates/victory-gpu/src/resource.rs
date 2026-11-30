@@ -3711,6 +3711,27 @@ mod tests {
     use crate::object::slot;
 
     #[test]
+    fn allocation_info_rejects_null_outputs_and_zero_length_dangling_inputs() {
+        assert!(allocation_info(std::ptr::null_mut(), 0, 0, 0, std::ptr::null()).is_null());
+        assert!(allocation_info2(std::ptr::null_mut(), 0, 0, 0, std::ptr::null(), std::ptr::null_mut()).is_null());
+
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let dangling = std::ptr::dangling::<ResourceDesc>();
+        assert_eq!(
+            allocation_info(&mut out, 0, 0, 0, dangling),
+            &mut out as *mut AllocationInfo
+        );
+        assert_eq!(out, AllocationInfo { size: 0, alignment: KIB_64 });
+
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        assert_eq!(
+            allocation_info(&mut out, 0, 0, 1, std::ptr::null()),
+            &mut out as *mut AllocationInfo
+        );
+        assert_eq!(out, AllocationInfo { size: u64::MAX, alignment: 0 });
+    }
+
+    #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
         // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
         // 63 R8_SNORM, 64 R8_SINT, 65 A8_UNORM. The R8 typeless family is
