@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -78,7 +78,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<HashMap<[u8; 32], Weak<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -107,25 +107,49 @@ pub(crate) fn kept() -> [u64; 7] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
-        })
-        .clone()
+    let shaders = shaders.get_or_insert_with(HashMap::new);
+    if let Some(shader) = shaders.get(full.as_bytes()).and_then(Weak::upgrade) {
+        return shader;
+    }
+
+    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let shader = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        container: bytes.to_vec(),
+        #[cfg(windows)]
+        ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+        #[cfg(windows)]
+        probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+    });
+    shaders.insert(*full.as_bytes(), Arc::downgrade(&shader));
+    shader
+}
+
+/// Remove lookup entries whose shader is no longer owned by a live pipeline.
+/// The table is deliberately weak: it shares live shaders without extending
+/// their lifetime beyond the title's pipelines and pending pipeline work.
+pub(crate) fn trim_shaders() {
+    let mut table = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shaders) = table.as_mut() {
+        shaders.retain(|_, shader| shader.strong_count() != 0);
+    }
+}
+
+impl Drop for Shader {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        KEPT[0].fetch_sub(1, Relaxed);
+        KEPT[1].fetch_sub(self.container.len() as u64, Relaxed);
+        #[cfg(windows)]
+        if let Some(Some(translated)) = self.translated.get() {
+            KEPT[2].fetch_sub(1, Relaxed);
+            KEPT[3].fetch_sub(translated.host.dxil.len() as u64, Relaxed);
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.
