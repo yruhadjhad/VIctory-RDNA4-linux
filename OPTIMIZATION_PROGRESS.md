@@ -799,3 +799,4 @@ Status: **source fix committed; local compilation still required.**
 - Verification: source patch committed, but `cargo check`, `cargo test`, `cargo clippy`, and runtime testing remain **not run**. The next required step is the user's local diagnostic build.
 - Commit: `b018c7e7f02b93790b1368b56077d3fdf70e5fe0`.
 
+- Launch helper hardening: `scripts/linux/build-run-860m.sh` now invokes both `build-xwin.sh` and `run.sh` through `bash`, so a missing executable bit on either helper cannot block the workflow. Commit: `0ca081732f2d93a387f58035d9d03bef0c1f03a1`.
