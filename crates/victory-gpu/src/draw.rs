@@ -3115,7 +3115,9 @@ impl State {
                     served = false;
                     break;
                 };
-                let estimate = there.map_or(span_bytes, |mapped| mapped.min(span_bytes));
+                // Staging.read covers the full selected mip span even when
+                // some title pages are absent; those pages are zero-filled.
+                let estimate = span_bytes;
                 let Some(reservation) = frame_budget.reserve(bytes_at_most, estimate) else {
                     served = false;
                     break;
