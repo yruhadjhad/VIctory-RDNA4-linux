@@ -802,3 +802,60 @@ Status: **source fix committed; local compilation still required.**
 - Launch helper hardening: `scripts/linux/build-run-860m.sh` now invokes both `build-xwin.sh` and `run.sh` through `bash`, so a missing executable bit on either helper cannot block the workflow. Commit: `0ca081732f2d93a387f58035d9d03bef0c1f03a1`.
 
 - Follow-up correction: the first repair commit left one escaped separator immediately before the channel declaration, so the compiler still saw that declaration inside the preceding comment. This was caught by the user's next local build. The remaining separator before `let (send, receive)` is now a real newline; the enqueue comment in `keep` is also confirmed as two physical lines. Source inspection confirms the declaration, receiver loop, sender field, and `try_send(job)` are now separate Rust statements. Commit: `e5f33af1370d5ea8024f9498ab17652187fddbbf`. This correction has not yet been compiled locally.
+
+
+## Protonida study — Stage 1 (2026-11-30)
+
+Status: **source study recorded; no Protonida code copied; Stage 2 implementation not yet started.**
+
+### Repository discovery and isolation
+
+- Repository: `https://github.com/deynesdev/Protonida`
+- Clone URL: `https://github.com/deynesdev/Protonida.git`
+- Default branch: `main`
+- Inspected source snapshot: GitHub search results identify commit `95762a8560cf57ecc4fb03f3e5513851cd79a717`; the fetched file blob IDs are recorded below.
+- The repository is public and readable through the connected GitHub integration. No URL or access token is needed for public read access.
+- Local `git remote -v`, sibling-directory checks, local environment/config inspection, and a scratch clone could not be performed: this session has no access to the user's Fedora filesystem or shell. No clone was made in the main release tree. Source was inspected remotely through GitHub file fetches, which are isolated from the target repository.
+- The target branch remains `laptop-860m-30fps-memory`. No new branch or Protonida source commit was created.
+
+### Protonida source files reviewed
+
+| Protonida path | Blob SHA | Relevant structures / functions | Findings and port decision |
+|---|---|---|---|
+| `crates/victory-gpu/src/resource.rs` | `55d03155798668547f5f9d8bbd1ce4c4eb259c72` | `Resource`, `HostTexture`, `KINDS`, `HOST_TEXTURES`, `texture_budget_bytes()`, `texture_floor_bytes()`, `room()`, `targets_room_kept()`, `room_percent()`, `fills()`, `hosted()` | Per-resource `made` mutex prevents duplicate creation for one resource, but the host-copy counters are incremented after `host_texture()` succeeds. There is no global in-progress byte reservation covering concurrent distinct texture creations. The floor and DXGI headroom policy are useful references, but do not close the target's check-then-allocate race. Do not port as a complete reservation solution. |
+| `crates/victory-gpu/src/residency.rs` | `1931e0ee8c1a3ddab8c11790c38e036e6d95e05c` | `RETRY_UPLOAD_AT`, `AVAILABLE_COMMIT`, `sample_commit()`, `admit_texture_pass()`, `allow_staging_growth()`, `refresh()`, `critical_commit()`, `prefetch_limit()` | Adds cached OS commit/physical-memory sampling, hysteretic pressure state, an E_OUTOFMEMORY retry cooldown, separate admission for reusing existing staging vs growing a new staging block, and a soft per-frame prefetch limit. Useful concepts for the 16-GiB UMA target, but thresholds and Windows memory counters need calibration. It is not a GPU allocation reservation system. |
+| `crates/victory-gpu/src/pool.rs` | `8d32565d8bb32c7b0317c97cb3c686afab54d03b` | `Pool<B>`, `Ranges`, `Piece`, `Block<B>`, `Ripe`, `take_ripe()`, `give()`, `rested()`, `reclaim()`, `StagingPiece::drop()`, `staging()`, `room()` | 64-MiB block pool with BTreeMap free-range splitting/coalescing; returned pieces enter a time-delayed `resting` queue; whole empty blocks are trimmed according to memory pressure. `Ripe` records submission started/finished watermarks and prefers blocks made before older submissions completed. The 2.5-second `REST` delay is not a GPU fence and must not be treated as proof of per-slice safety. Port only the explicit fence-watermark eligibility concept and tested coalescing patterns, not the fixed delay as a synchronization substitute. |
+| `crates/victory-gpu/src/texture.rs` | `98aa7338541763bd57375d13e4ab49b59f19b06b` | `STAGING`, `staged()`, `staged_memory()`, `unstage()`, `live_staging_bytes()`, texture staging and detile helpers | Staging bytes are tracked and staging-map ownership is separated from list-held references. `unstage()` removes the map entry while list references can keep the underlying allocation alive. The target's stronger per-allocation fence/ownership gate should remain authoritative; add accounting for retained versions rather than replacing it with age-based reuse. |
+| `crates/victory-gpu/src/draw.rs` | Inspected at the source snapshot above | `heap_textures()`, `SPENT`, per-frame and per-pass upload budgets | The current implementation still checks `SPENT.load()` and later adds with `SPENT.fetch_add()`. Concurrent recording threads can pass the same check before either adds bytes. Protonida does **not** provide the requested atomic reservation fix; implement this independently in the target with a bounded CAS reservation and rollback on every non-upload path. |
+| `crates/victory-gpu/src/texture/ahead.rs` | Inspected at the source snapshot above | `Job`, `Worker::work()`, `Worker::copy()`, `Job::record()`, `finish()`, queue and byte counters | Dedicated copy workers batch jobs, keep job/resource references through submission, wait on their own fence, then publish completion and release queued-byte accounting. Important failure-path defect to avoid copying: `Worker::work()` calls `finish(jobs)` even when `copy()` returns an error, while `finish()` marks staging uploaded and the job DONE. Completion must only be published after a confirmed fence completion; device loss or uncertain submission must retain/poison the affected state rather than report success. |
+| `crates/victory-gpu/src/host.rs` | `e3a89497f23c38c1c329be031bb904132d07a552` | `STARTED`, `FINISHED`, `submissions()`, `retire()`, `retire_resource()`, `bury()`, `sweep()` | Exposes started and contiguous finished submission watermarks, retires COM resources against submission numbers, and periodically sweeps idle resources/pools. The extra `bury_lag` is conservative retention, not a replacement for actual fence completion. Preserve the target's existing retirement model unless a concrete defect is demonstrated. |
+| `crates/victory-gpu/src/shadow.rs` | `a663fc03aa831d45042ba61a1b5f6565c237d70a` | `Shadow`, `Card`, `pending`, `flights`, `before`, `merging`, `kept`, card-copy budget helpers | Sophisticated CPU/card mirror and dirty-range tracking. This is a broad, architecture-specific renderer path; no direct port is justified for the present host-texture admission bug. Preserve existing shadow/write-watch behavior. |
+
+### Key conclusions for the Radeon 860M target
+
+1. **No direct Protonida implementation of global texture-copy reservations was found.** Its `hosted()` path serializes creation only per resource and increments `KINDS[1]` after allocation. Concurrent distinct resources can still all observe available room before their allocations are reflected in counters. The requested RAII reservation must be designed and added in the target rather than claimed as a Protonida port.
+2. **No direct Protonida fix for the per-frame `SPENT` race was found.** Its draw path has the same load/check then fetch-add pattern. A compare-exchange reservation must be independently implemented and tested in the target.
+3. **Useful transferable patterns:** separate host commit pressure from adapter memory pressure; distinguish reuse of committed staging from growth; apply hysteresis and allocation-failure cooldown; track pool blocks and suballocation ranges separately; prefer blocks whose creation predates in-flight submissions; retain resource owners until actual fence completion; expose separate counters for live, reserved, staging, and pooled bytes.
+4. **Unsafe / correctness hazards to avoid:** Protonida's upload-ahead worker publishes `DONE` after a failed copy; pool `REST` time is not fence evidence; its staging pool uses raw mapped pointers and COM callback interfaces with unsafe ownership contracts that cannot be copied without auditing the target's corresponding FFI invariants.
+5. **Hardware mismatch:** Protonida's README and design are substantially tuned around discrete NVIDIA adapters, WDDM local budgets, and a separate patched Wine server. Its memory-pressure concepts may transfer, but NVIDIA descriptor/renderer ports, in-place heap mapping, DLSS, and card-buffer policies are not assumed suitable for the Radeon 860M UMA path.
+
+### Porting plan recorded for subsequent stages
+
+- **Stage 2A — Filled-texture reservation:** add a process-wide atomic byte reservation for pending filled-texture host allocations. Compute a conservative allocation upper bound before `host_texture()`; reserve against both the explicit texture cap and the available adapter headroom; include active reservations in all admission decisions. Use an RAII guard that releases on every early return/error and converts the reservation into the existing live `KINDS` accounting only after the host texture is successfully created and its actual byte size is known. If actual size is lower, release the difference; if higher than the reservation, perform a safe delta reservation before publishing. Audit tiled/partial-level allocations and host target textures separately so they are not misclassified as title-filled copies.
+- **Stage 2B — Atomic frame upload allowance:** replace the `SPENT.load()` admission check plus post-upload `fetch_add()` with a compare-exchange reservation helper. Reserve before staging/recording work, return a guard, commit only the bytes actually uploaded, and release on table-only, refused, failed, unchanged, or other no-upload paths. Preserve the independent bake/early-pass allowances and ensure their accounting semantics remain explicit. Add multithreaded oversubscription, rollback, exact-cap, and frame-reset tests.
+- **Stage 3 — Staging and residency:** keep the target's staging-version ownership/fence gate as the source of truth; add per-version byte telemetry; audit every reset, map replacement, list reference, submission fence, and retirement transition. Adapt pool reuse only after a proof that every returned range is fence-complete. Keep texture, buffer-mirror, render-target, and system-commit budgets distinct.
+- **Stage 4+ — queue, pool, copies, telemetry, unsafe:** audit pressure backoff and E_OUTOFMEMORY recovery; pool fragmentation and retirement; upload-ahead failure states; duplicate copies; and full unsafe inventory. Do not transplant Protonida's architecture wholesale.
+
+### Stage 1 verification and counters
+
+- Protonida files fetched and reviewed: **8** paths listed above; no files modified in Protonida.
+- Target files modified in Stage 1: **none**; this entry is documentation only.
+- Rust unsafe audit: **16 / 260 files inspected; 244 remain**. Stage 1 did not claim any additional Rust file as audited. No unsafe blocks added or modified.
+- Cargo check: **not run** (GitHub connector has no Cargo execution environment).
+- Cargo test: **not run**.
+- Cargo clippy: **not run**.
+- Local remote/config/sibling directory inspection and scratch clone: **not possible from this session**; no claim made that these were checked.
+- No hardware, frame-time, RAM, GTT, or game-run improvement is claimed.
+- Rejected: copying Protonida's unchanged `SPENT` check-then-add; treating its `REST` delay as fence completion; copying its failed-upload completion behavior; blindly porting discrete-GPU budget thresholds or NVIDIA-specific renderer code.
+
+Next: implement Stage 2A and 2B on `laptop-860m-30fps-memory`, beginning with a complete call-site audit of `hosted()`, `host_texture()`, `filled_texture_bytes()`, `card_has_room()`, `sweep_for_texture_budget()`, and every `SPENT` read/write/reset path.
