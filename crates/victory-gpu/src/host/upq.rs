@@ -71,7 +71,9 @@ struct Queue {
     free: Vec<Slot>,
 }
 
-// SAFETY: as `Slot`.
+// SAFETY: the queue and fence are free-threaded COM interfaces. Queue is
+// moved only as the value protected by QUEUE's mutex; send holds that mutex
+// while issuing work and the slot is returned only after its draw plan retires.
 unsafe impl Send for Queue {}
 
 /// `None` inside: none could be made (then nothing goes this way).
@@ -115,7 +117,8 @@ fn return_slot(q: &mut Queue, slot: Slot) {
 }
 
 fn make_queue(device: &ID3D12Device) -> Option<Queue> {
-    // SAFETY: plain object creation.
+    // SAFETY: device is the live host D3D12 device; the API initializes each
+    // returned COM interface before it is stored in Queue.
     let made = unsafe {
         (|| -> windows::core::Result<Queue> {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -140,7 +143,8 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
 }
 
 fn make_slot(device: &ID3D12Device) -> Option<Slot> {
-    // SAFETY: plain object creation.
+    // SAFETY: device is the live host D3D12 device; the allocator and list are
+    // created as a matched pair and the list is closed before it is returned.
     unsafe {
         (|| -> windows::core::Result<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
