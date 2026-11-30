@@ -86,6 +86,10 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A failed copy-queue submission is treated as device-path failure. Do not
+/// claim the texture was uploaded or release resources whose GPU completion
+/// could not be established.
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Reserves queue capacity atomically. The old load-then-fetch_add sequence
 /// let concurrent claimers all pass the same byte check and oversubscribe
@@ -149,6 +153,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         STATS[4].fetch_add(1, Relaxed);
         None
     };
+    if FAILED.load(Relaxed) {
+        return turned_down();
+    }
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,6 +210,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    // The job remains owned by ON_THEIR_WAY if the device path has failed;
+    // never enqueue more work after a copy-queue failure.
+    if FAILED.load(Relaxed) {
+        return;
+    }
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
 }
@@ -222,7 +234,10 @@ pub(crate) fn listed(copy: &HostTexture) -> bool {
     // PENDING is published before staging is built. Wait for either the
     // completed upload or an explicit fallback transition, even if the job
     // has not yet appeared in ON_THEIR_WAY.
-    while copy.ahead.load(Relaxed) == PENDING && started.elapsed().as_millis() < 1000 {
+    while copy.ahead.load(Relaxed) == PENDING
+        && !FAILED.load(Relaxed)
+        && started.elapsed().as_millis() < 1000
+    {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
     // Do not record a competing list upload while the copy queue may still
@@ -268,6 +283,11 @@ struct Worker {
     fence: ID3D12Fence,
 }
 
+/// Workers whose queue submission or completion failed. Keeping these
+/// objects alive avoids releasing command allocators/lists with uncertain
+/// GPU completion; the failure latch prevents further speculative work.
+static FAILED_WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
 
@@ -284,13 +304,23 @@ impl Worker {
     }
 
     fn work(self) {
+        let mut worker = Some(self);
         let mut value = 0;
         loop {
+            if FAILED.load(Relaxed) {
+                FAILED_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(worker.take().unwrap());
+                return;
+            }
             let mut jobs = Vec::new();
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
+                while queue.is_empty() && !FAILED.load(Relaxed) {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+                if FAILED.load(Relaxed) {
+                    drop(queue);
+                    FAILED_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(worker.take().unwrap());
+                    return;
                 }
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
@@ -301,10 +331,20 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match worker.as_ref().unwrap().copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(e) => {
+                    tracing::error!(error = %e, "texture upload-ahead copy queue failed; retaining pending resources");
+                    FAILED.store(true, Relaxed);
+                    LANDED.notify_all();
+                    QUEUE.1.notify_all();
+                    // ON_THEIR_WAY owns every job from this batch. Keep the
+                    // allocator/list/fence too: submission may have happened
+                    // before Signal or the blocking fence wait failed.
+                    FAILED_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(worker.take().unwrap());
+                    return;
+                }
             }
-            finish(jobs);
         }
     }
 
