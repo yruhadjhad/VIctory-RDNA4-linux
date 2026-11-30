@@ -799,8 +799,12 @@ fn worker_count() -> usize {
         let configured = std::env::var("VICTORY_DSTORAGE_WORKERS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok());
-        configured.unwrap_or(available).clamp(1, 32)
+        clamp_worker_count(available, configured)
     })
+}
+
+fn clamp_worker_count(available: usize, configured: Option<usize>) -> usize {
+    configured.unwrap_or(available).clamp(1, 32)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -2001,6 +2005,15 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_count_is_bounded_and_configurable() {
+        assert_eq!(clamp_worker_count(16, None), 16);
+        assert_eq!(clamp_worker_count(16, Some(6)), 6);
+        assert_eq!(clamp_worker_count(16, Some(0)), 1);
+        assert_eq!(clamp_worker_count(16, Some(128)), 32);
+        assert_eq!(clamp_worker_count(0, None), 1);
+    }
+
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
