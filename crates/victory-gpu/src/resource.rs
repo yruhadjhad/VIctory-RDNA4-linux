@@ -1297,6 +1297,33 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Publishes a small cached answer for a monotonically increasing time
+/// bucket. A slower query for an older bucket cannot overwrite a newer one.
+fn cached_bucket(
+    last: &std::sync::atomic::AtomicU64,
+    bucket: u64,
+    bits: u32,
+    compute: impl FnOnce() -> u64,
+) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mask = (1u64 << bits) - 1;
+    let mut seen = last.load(Relaxed);
+    if seen >> bits == bucket {
+        return seen & mask;
+    }
+    let answer = compute() & mask;
+    let value = (bucket << bits) | answer;
+    loop {
+        if seen >> bits >= bucket {
+            return seen & mask;
+        }
+        match last.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
+            Ok(_) => return answer,
+            Err(actual) => seen = actual,
+        }
+    }
+}
+
 /// The share of the card's local VRAM budget in use, in percent (cached for
 /// a tenth of a second via [`crate::host::now_ms`]).
 #[cfg(windows)]
@@ -1304,26 +1331,12 @@ fn video_memory_percent() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 8 == tenth {
-        return last & 0xff;
-    }
-    let pct = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
-    let value = (tenth << 8) | pct;
-    let mut seen = last;
-    loop {
-        // A slower concurrent query must not overwrite a newer time bucket.
-        if seen >> 8 >= tenth {
-            return seen & 0xff;
-        }
-        match LAST.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
-            Ok(_) => return pct,
-            Err(actual) => seen = actual,
-        }
-    }
+    cached_bucket(&LAST, tenth, 8, || {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
+            .unwrap_or(0)
+    })
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
@@ -2011,24 +2024,9 @@ pub(crate) fn room_lately() -> bool {
     // answer in the lowest bit.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 1 == tenth {
-        return last & 1 != 0;
-    }
-    let room = room(crate::host::host().and_then(|h| h.video_memory()));
-    let value = (tenth << 1) | u64::from(room);
-    let mut seen = last;
-    loop {
-        // A slower concurrent budget query must not publish an older answer
-        // over a newer tenth-second bucket.
-        if seen >> 1 >= tenth {
-            return seen & 1 != 0;
-        }
-        match LAST.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
-            Ok(_) => return room,
-            Err(actual) => seen = actual,
-        }
-    }
+    cached_bucket(&LAST, tenth, 1, || {
+        u64::from(room(crate::host::host().and_then(|h| h.video_memory())))
+    }) != 0
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -5005,6 +5003,16 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn a_slow_old_budget_sample_cannot_overwrite_a_newer_bucket() {
+        use std::sync::atomic::AtomicU64;
+        let last = AtomicU64::new((12 << 8) | 75);
+        assert_eq!(cached_bucket(&last, 11, 8, || 10), 75);
+        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), (12 << 8) | 75);
+        assert_eq!(cached_bucket(&last, 13, 8, || 55), 55);
+        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), (13 << 8) | 55);
     }
 
     #[test]
