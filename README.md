@@ -68,6 +68,26 @@ scripts/profile; shared Rust code continues to target Windows MSVC.
 The separate Windows desktop validation target is a Ryzen 7 7800X3D, 32 GiB DDR5 and
 Radeon RX 7900 XT. It is not represented as tested by the measurements above.
 
+
+### D3D12 state filtering and deferred destruction
+
+The command-list state cache suppresses redundant PSO, root-signature, descriptor-heap,
+render-target, root-constant, topology, viewport, scissor, blend, stencil and depth-bound
+updates. Root-constant payload storage is reused per root parameter and invalidated when
+the host root signature or command list changes.
+
+Host resources and COM objects are retired against two independent clocks: the last
+possibly using submission must have completed, and two full frames must have elapsed
+(`VICTORY_BURY_FRAMES=2`). An optional `VICTORY_BURY_LAG` adds a submission-count grace
+period; the 860M profile sets it to zero so high submission rates do not retain resources
+for an unbounded number of frames. This policy applies to native Windows and Wine/Proton.
+
+The write-watch journal already uses sharded page-note locks, submission-wide ahead
+queries, and reusable per-thread GetWriteWatch answer buffers. Diagnostics builds already
+record GetWriteWatch duration and call counts. The pipeline library also already releases
+mapped-file pages after quiet periods, while shader-cache entries are weakly held and
+pruned. Those mechanisms are being audited and measured before deeper redesign.
+
 ## How to run it on Linux
 
 Built on Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin); no Windows machine needed.
