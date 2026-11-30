@@ -57,9 +57,6 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
-    /// D3D12 architecture reports unified memory. On UMA, DXGI's non-local
-    /// segment has no independent budget and must not gate local residency.
-    uma: bool,
     /// Shader-visible heaps of one slot, bound where a list sets no view or
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1243,7 +1240,6 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
-            uma,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -10494,11 +10490,11 @@ impl Host {
         // Microsoft documents the non-local budget as always zero on UMA.
         // Querying it adds no useful constraint and can make an otherwise
         // valid local budget appear unavailable if the driver rejects it.
-        let non_local = if self.uma {
-            Some(DXGI_QUERY_VIDEO_MEMORY_INFO::default())
-        } else {
-            query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
-        };
+        // Keep the non-local query even on UMA: under Proton, DXVK maps
+        // Vulkan memory heaps into DXGI segments by DEVICE_LOCAL heap flags,
+        // so a host-visible GTT heap may be reported as non-local despite
+        // native-Windows UMA documentation describing that segment as zero.
+        let non_local = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
         [local, non_local]
     }
 
