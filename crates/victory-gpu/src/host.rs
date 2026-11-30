@@ -57,6 +57,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// D3D12 architecture reports unified memory. On UMA, DXGI's non-local
+    /// segment has no independent budget and must not gate local residency.
+    uma: bool,
     /// Shader-visible heaps of one slot, bound where a list sets no view or
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1183,6 +1186,22 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let architecture_known = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+            .is_ok();
+        let uma = architecture_known && architecture.UMA.as_bool();
+        tracing::info!(
+            architecture_known,
+            uma,
+            cache_coherent_uma = architecture.CacheCoherentUMA.as_bool(),
+            isolated_mmu = architecture.IsolatedMMU.as_bool(),
+            "host D3D12 memory architecture"
+        );
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1224,6 +1243,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            uma,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -10464,12 +10484,22 @@ impl Host {
     }
 
     fn query_video_memory_groups(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
-        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|segment| {
+        let query = |segment| {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             // SAFETY: DXGI writes the result to the live structure.
             unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, segment, &mut info) }.ok()?;
             Some(info)
-        })
+        };
+        let local = query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        // Microsoft documents the non-local budget as always zero on UMA.
+        // Querying it adds no useful constraint and can make an otherwise
+        // valid local budget appear unavailable if the driver rejects it.
+        let non_local = if self.uma {
+            Some(DXGI_QUERY_VIDEO_MEMORY_INFO::default())
+        } else {
+            query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+        };
+        [local, non_local]
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
