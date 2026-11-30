@@ -1899,8 +1899,8 @@ fn card_has_room(
             .saturating_add(target_room);
         let local_has_room = accounted < budget / 100 * ceiling;
         // On unified-memory APUs, DXGI also reports a separate non-local
-        // budget. Do not let texture uploads continue into that segment's
-        // final 10% merely because the local segment still has room.
+        // budget. Respect the same configurable headroom there instead of
+        // relying on the local segment alone.
         let shared_has_room =
             shared_budget == 0 || shared_used < shared_budget / 100 * ceiling;
         local_has_room && shared_has_room
