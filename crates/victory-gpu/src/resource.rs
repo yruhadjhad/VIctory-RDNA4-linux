@@ -1738,6 +1738,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+        let mut filled_reservation = None;
+        let mut admission_deferred = false;
         // Levels on demand (`crate::tiles`): a texture the title places in
         // memory and fills, of a megabyte or more, that does not hold all
         // its levels now, is made without memory and given it level by
@@ -1764,7 +1766,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(
+                    &r.desc,
+                    r.host.state,
+                    clear,
+                    true,
+                    &mut filled_reservation,
+                    &mut admission_deferred,
+                )
+            } else {
+                None
+            };
+            if admission_deferred {
+                return None;
+            }
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1797,8 +1813,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                &mut filled_reservation,
+                &mut admission_deferred,
+            ),
         };
+        if admission_deferred {
+            return None;
+        }
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -1830,8 +1855,23 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         host.filled = fills(&r.desc);
         if host.filled {
+            let Some(reservation) = filled_reservation.as_ref() else {
+                tracing::error!(resource = ?this, "filled host texture reached publication without a byte reservation");
+                return None;
+            };
+            if host.bytes > reservation.bytes {
+                tracing::error!(
+                    resource = ?this,
+                    reserved_bytes = reservation.bytes,
+                    actual_bytes = host.bytes,
+                    "host texture allocation exceeded its admission reservation"
+                );
+                return None;
+            }
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
+            // Publish live accounting before releasing the pending reservation.
+            drop(filled_reservation.take());
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -1928,37 +1968,70 @@ pub(crate) fn card_has_room(
     target_room: u64,
     percent: u64,
 ) -> Option<bool> {
+    card_has_room_with_pending(memory, pool_room, buffer_room, target_room, 0, percent)
+}
+
+#[cfg(any(windows, test))]
+fn card_has_room_with_pending(
+    memory: Option<[u64; 4]>,
+    pool_room: u64,
+    buffer_room: u64,
+    target_room: u64,
+    pending_bytes: u64,
+    percent: u64,
+) -> Option<bool> {
     memory.map(|[budget, used, shared_budget, shared_used]| {
         let ceiling = percent.clamp(50, 97);
         let accounted = used
             .saturating_sub(pool_room)
             .saturating_add(buffer_room)
-            .saturating_add(target_room);
+            .saturating_add(target_room)
+            .saturating_add(pending_bytes);
         let local_has_room = accounted < budget / 100 * ceiling;
         // On unified-memory APUs, DXGI also reports a separate non-local
-        // budget. Respect the same configurable headroom there instead of
-        // relying on the local segment alone.
-        let shared_has_room =
-            shared_budget == 0 || shared_used < shared_budget / 100 * ceiling;
+        // budget. Pending host textures must fit both segments too.
+        let shared_has_room = shared_budget == 0
+            || shared_used.saturating_add(pending_bytes) < shared_budget / 100 * ceiling;
         local_has_room && shared_has_room
     })
 }
 
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+#[cfg(windows)]
+static RESERVED_FILLED_TEXTURE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+struct FilledTextureReservation {
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Drop for FilledTextureReservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            RESERVED_FILLED_TEXTURE_BYTES.fetch_sub(
+                self.bytes,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn filled_texture_room(memory: Option<[u64; 4]>, pending_bytes: u64) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    let filled = filled_texture_bytes();
+    let filled = filled_texture_bytes().saturating_add(pending_bytes);
     if let Some(limit) = texture_budget_bytes() {
         if filled >= limit {
             return false;
         }
-        // Keep the explicit cap as a fallback when DXGI cannot report a
-        // budget, but when it can, enforce both limits together.
         return match memory {
-            Some(_) => card_has_room(
+            Some(_) => card_has_room_with_pending(
                 memory,
                 crate::pool::texture_room(),
                 crate::shadow::card_room_kept(),
                 targets_room_kept(),
+                pending_bytes,
                 room_percent(),
             )
             .unwrap_or(false),
@@ -1970,15 +2043,65 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return true;
     }
     match memory {
-        Some(_) => card_has_room(
+        Some(_) => card_has_room_with_pending(
             memory,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
             targets_room_kept(),
+            pending_bytes,
             room_percent(),
         )
         .unwrap_or(false),
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+#[cfg(windows)]
+fn reserve_filled_texture(
+    bytes: u64,
+    memory: Option<[u64; 4]>,
+) -> Option<FilledTextureReservation> {
+    use std::sync::atomic::Ordering;
+    if bytes == 0 {
+        return None;
+    }
+    let mut reserved = RESERVED_FILLED_TEXTURE_BYTES.load(Ordering::Acquire);
+    loop {
+        let next = reserved.checked_add(bytes)?;
+        if !filled_texture_room(memory, next) {
+            return None;
+        }
+        match RESERVED_FILLED_TEXTURE_BYTES.compare_exchange_weak(
+            reserved,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(FilledTextureReservation { bytes }),
+            Err(actual) => reserved = actual,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn filled_texture_bytes_with_reservations() -> u64 {
+    filled_texture_bytes().saturating_add(
+        RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    #[cfg(windows)]
+    {
+        filled_texture_room(
+            memory,
+            RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = memory;
+        false
     }
 }
 
@@ -2325,8 +2448,12 @@ pub(crate) fn let_go_idle() {
     if let Some(limit) = limit {
         // If a queued copy just dropped, read the live counters after its decrement.
         let retiring = RETIRING_TEXTURE_BYTES.load(Acquire);
-        (idle_ms, most, texture_most) =
-            sweep_for_texture_budget((idle_ms, most), filled_texture_bytes(), retiring, limit);
+        (idle_ms, most, texture_most) = sweep_for_texture_budget(
+            (idle_ms, most),
+            filled_texture_bytes_with_reservations(),
+            retiring,
+            limit,
+        );
     }
     if most == 0 && texture_most == 0 {
         return;
@@ -2717,8 +2844,10 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    reservation: &mut Option<FilledTextureReservation>,
+    deferred: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, reservation, deferred)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2729,6 +2858,8 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    reservation: &mut Option<FilledTextureReservation>,
+    deferred: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -2767,6 +2898,20 @@ fn host_texture_as(
     // their unordered access views plain UNORM.
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
+    }
+    if fills(desc) && reservation.is_none() {
+        // SAFETY: d is the normalized single-resource description used by
+        // the following pool, committed, or reserved creation path.
+        let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        if allocation.SizeInBytes == u64::MAX || allocation.SizeInBytes == 0 {
+            *deferred = true;
+            return None;
+        }
+        let Some(held) = reserve_filled_texture(allocation.SizeInBytes, host.video_memory()) else {
+            *deferred = true;
+            return None;
+        };
+        *reservation = Some(held);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
