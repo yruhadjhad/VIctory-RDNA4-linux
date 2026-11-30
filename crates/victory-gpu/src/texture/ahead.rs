@@ -35,6 +35,9 @@ pub(crate) const LISTED: u8 = 3;
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+/// Hard cap on all queued and in-flight jobs, including jobs being copied by
+/// workers. The byte cap alone admits thousands of tiny textures.
+const MAX_PENDING_JOBS: usize = 512;
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -82,6 +85,54 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reserves queue capacity atomically. The old load-then-fetch_add sequence
+/// let concurrent claimers all pass the same byte check and oversubscribe
+/// the speculative staging budget.
+fn reserve_in(
+    bytes: &AtomicU64,
+    jobs: &std::sync::atomic::AtomicUsize,
+    amount: u64,
+    max_bytes: u64,
+    max_jobs: usize,
+) -> bool {
+    let mut used = bytes.load(Relaxed);
+    loop {
+        if amount > max_bytes.saturating_sub(used) {
+            return false;
+        }
+        match bytes.compare_exchange_weak(used, used + amount, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => used = actual,
+        }
+    }
+
+    let mut count = jobs.load(Relaxed);
+    loop {
+        if count >= max_jobs {
+            bytes.fetch_sub(amount, Relaxed);
+            return false;
+        }
+        match jobs.compare_exchange_weak(count, count + 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => count = actual,
+        }
+    }
+}
+
+fn reserve(amount: u64, max_bytes: u64) -> bool {
+    reserve_in(&BYTES, &JOBS, amount, max_bytes, MAX_PENDING_JOBS)
+}
+
+fn release_in(bytes: &AtomicU64, jobs: &std::sync::atomic::AtomicUsize, amount: u64) {
+    bytes.fetch_sub(amount, Relaxed);
+    jobs.fetch_sub(1, Relaxed);
+}
+
+fn release(amount: u64) {
+    release_in(&BYTES, &JOBS, amount);
+}
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -131,11 +182,17 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };
+    // Reserve only after the exact staging footprint is known. This second,
+    // atomic check closes the race between concurrent claimers that all saw
+    // room in the inexpensive pre-check above.
+    if !reserve(staging.read as u64, most) {
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
 }
@@ -293,7 +350,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        release(job.staging.read as u64);
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,6 +371,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
                 STATS[5].load(Relaxed)
+            );
+            tracing::debug!(
+                pending_bytes = BYTES.load(Relaxed),
+                pending_jobs = JOBS.load(Relaxed),
+                "texture upload-ahead capacity after completed batch"
+            );
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -338,6 +401,41 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_upload_reservations_enforce_byte_and_job_limits() {
+        let bytes = AtomicU64::new(0);
+        let jobs = std::sync::atomic::AtomicUsize::new(0);
+        assert!(reserve_in(&bytes, &jobs, 8, 16, 2));
+        assert!(reserve_in(&bytes, &jobs, 8, 16, 2));
+        assert!(!reserve_in(&bytes, &jobs, 1, 16, 2));
+        assert_eq!(bytes.load(Relaxed), 16);
+        assert_eq!(jobs.load(Relaxed), 2);
+        release_in(&bytes, &jobs, 8);
+        assert!(reserve_in(&bytes, &jobs, 8, 16, 2));
+        assert_eq!(bytes.load(Relaxed), 16);
+        assert_eq!(jobs.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn concurrent_upload_reservations_cannot_oversubscribe() {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                let (bytes, jobs, accepted) = (bytes.clone(), jobs.clone(), accepted.clone());
+                scope.spawn(move || {
+                    if reserve_in(&bytes, &jobs, 1, 8, 8) {
+                        accepted.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Relaxed), 8);
+        assert_eq!(bytes.load(Relaxed), 8);
+        assert_eq!(jobs.load(Relaxed), 8);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
