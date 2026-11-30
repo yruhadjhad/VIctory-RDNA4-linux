@@ -1810,8 +1810,16 @@ fn read_source<'a>(
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    scratch.resize(size, 0);
-    read_into(request, scratch)?;
+    scratch.clear();
+    scratch.try_reserve(size).map_err(|_| E_OUTOFMEMORY)?;
+    // SAFETY: reserve guarantees `size` writable bytes. `read_into` only
+    // writes this output slice; the Vec length remains zero until every byte
+    // has been initialized successfully, so an error cannot expose
+    // uninitialized memory.
+    let read = unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr(), size) };
+    read_into(request, read)?;
+    // SAFETY: `read_into` returns Ok only after filling the entire slice.
+    unsafe { scratch.set_len(size) };
     Ok(Cow::Borrowed(scratch.as_slice()))
 }
 
