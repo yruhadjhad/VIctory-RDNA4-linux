@@ -76,6 +76,12 @@ impl Cache {
         input: &[u8],
     ) -> Result<PathBuf> {
         let key = CacheKey::new_prefixed(converter, prefix, input);
+        let path = self.path_for(&key);
+        // Keep the common cache-hit path free of mutex acquisition.
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
         let gate = {
             let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             // Do not let old, completed keys accumulate for the lifetime of
@@ -93,7 +99,6 @@ impl Cache {
         // Serialize only callers for this exact content key. Different
         // shaders/assets still convert concurrently.
         let _same_key = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self.path_for(&key);
         // Recheck after acquiring the gate: another worker may have filled
         // this key while this caller was waiting.
         if path.is_file() {
