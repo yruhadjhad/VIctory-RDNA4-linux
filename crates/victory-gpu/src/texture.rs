@@ -71,6 +71,9 @@ pub(crate) struct Staging {
     /// only when `!uploaded || dirty`.
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// Greatest host submission fence value whose prelude reads this buffer.
+    /// A new version is not reusable until this value has completed.
+    last_submission: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -911,7 +914,10 @@ impl PreludeUpload {
     /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
-    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList, submission: u64) {
+        // Publish the exact submission fence value before recording any GPU
+        // read. The list retains this Staging until its fence has completed.
+        self.staging.last_submission.fetch_max(submission, std::sync::atomic::Ordering::Release);
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
@@ -1918,14 +1924,17 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
-/// A staging allocation may be rewritten only while the global staging
-/// table is its sole owner. A list's deferred upload holds another `Arc`
-/// until `HostList::reset`, which is called only after every submission
-/// of that list has reached the host fence. If another owner exists, the
-/// caller must make a fresh allocation rather than overwrite bytes a list
-/// may still have queued for GPU reads.
-fn staging_is_exclusive(staging: &Arc<Staging>) -> bool {
-    Arc::strong_count(staging) == 1
+/// A staging allocation may be rewritten only when the global staging table
+/// is its sole owner AND its last recorded GPU read has reached the host
+/// fence. The Arc condition protects recording and in-flight list ownership;
+/// the monotonic fence token is an independent guard against accidentally
+/// releasing a list reference before its submission has completed.
+fn staging_is_exclusive<T>(
+    staging: &Arc<T>,
+    last_submission: u64,
+    completed_submission: u64,
+) -> bool {
+    Arc::strong_count(staging) == 1 && completed_submission >= last_submission
 }
 
 /// The staging state of a title texture, made on first use.
@@ -1939,7 +1948,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
-        && staging_is_exclusive(s)
+        && staging_is_exclusive(
+            s,
+            s.last_submission.load(std::sync::atomic::Ordering::Acquire),
+            crate::host::submissions().1,
+        )
     {
         return Some(s.clone());
     }
@@ -2030,6 +2043,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        last_submission: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -2051,20 +2065,22 @@ mod title_memory_tests {
     #[test]
     fn staging_versions_are_not_reused_while_lists_own_them() {
         let shared = std::sync::Arc::new(());
-        assert!(staging_is_exclusive(&shared), "the table alone may reuse it");
+        assert!(staging_is_exclusive(&shared, 0, 0), "unused table entry may be reused");
 
         let first_list = std::sync::Arc::clone(&shared);
-        assert!(!staging_is_exclusive(&shared), "first list owns the slice");
+        assert!(!staging_is_exclusive(&shared, 0, 0), "first list owns the slice");
 
         let second_version = std::sync::Arc::new(());
         let second_list = std::sync::Arc::clone(&second_version);
-        assert!(!staging_is_exclusive(&second_version), "second list owns a distinct slice");
+        assert!(!staging_is_exclusive(&second_version, 0, 0), "second list owns a distinct slice");
         assert!(!std::sync::Arc::ptr_eq(&shared, &second_version));
 
         drop(first_list);
-        assert!(staging_is_exclusive(&shared), "reuse becomes possible after list reset");
+        assert!(staging_is_exclusive(&shared, 7, 7), "reuse after the list reset and fence completion");
+        assert!(!staging_is_exclusive(&shared, 8, 7), "fence-incomplete versions remain unavailable");
+        assert!(staging_is_exclusive(&shared, 8, 8), "reuse after the exact fence value completes");
         drop(second_list);
-        assert!(staging_is_exclusive(&second_version));
+        assert!(staging_is_exclusive(&second_version, 0, 0));
     }
 
     /// Title memory whose tail is reserved and not committed reads through
