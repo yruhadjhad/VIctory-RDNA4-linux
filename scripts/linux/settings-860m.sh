@@ -10,9 +10,9 @@
 : "${VICTORY_CONSOLE:=series-s}"
 
 # The game's actual output-size patch, not just the Gamescope window size.
-: "${VICTORY_OUTPUT:=1280x720}"
-: "${VICTORY_RENDER_SCALE:=0.75}"
-: "${GAMESCOPE_W:=1280}" "${GAMESCOPE_H:=720}"
+: "${VICTORY_OUTPUT:=1920x1080}"
+: "${VICTORY_RENDER_SCALE:=0.5}"
+: "${GAMESCOPE_W:=1920}" "${GAMESCOPE_H:=1080}"
 : "${GAMESCOPE_MODE:=windowed}"
 
 # Start host-memory admission earlier on a 16 GiB machine. The runtime uses
