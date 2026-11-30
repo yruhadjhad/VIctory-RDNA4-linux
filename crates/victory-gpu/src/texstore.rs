@@ -549,6 +549,15 @@ mod tests {
     }
 
     #[test]
+    fn job_budget_guard_releases_reserved_bytes_on_drop() {
+        let before = JOB_BYTES.load(Relaxed);
+        let budget = JobBudget::reserve(64).expect("available job budget");
+        assert_eq!(JOB_BYTES.load(Relaxed), before + 64);
+        drop(budget);
+        assert_eq!(JOB_BYTES.load(Relaxed), before);
+    }
+
+    #[test]
     fn index_lines_read_back() {
         let key = Key { shape: [1024, 512, 71, 11], level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
         let entry = Entry { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, levels: 3 };
