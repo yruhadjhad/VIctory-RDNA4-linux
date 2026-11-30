@@ -1918,6 +1918,16 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// A staging allocation may be rewritten only while the global staging
+/// table is its sole owner. A list's deferred upload holds another `Arc`
+/// until `HostList::reset`, which is called only after every submission
+/// of that list has reached the host fence. If another owner exists, the
+/// caller must make a fresh allocation rather than overwrite bytes a list
+/// may still have queued for GPU reads.
+fn staging_is_exclusive(staging: &Arc<Staging>) -> bool {
+    Arc::strong_count(staging) == 1
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -1929,6 +1939,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
+        && staging_is_exclusive(s)
     {
         return Some(s.clone());
     }
@@ -2032,7 +2043,29 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 
 #[cfg(test)]
 mod title_memory_tests {
-    use super::with_title;
+    use super::{staging_is_exclusive, with_title};
+
+    /// A list-held staging Arc is an exclusive-use lease: a second list
+    /// cannot reuse the allocation until the first list is reset after its
+    /// GPU submission completes. A separate version remains independent.
+    #[test]
+    fn staging_versions_are_not_reused_while_lists_own_them() {
+        let shared = std::sync::Arc::new(());
+        assert!(staging_is_exclusive(&shared), "the table alone may reuse it");
+
+        let first_list = std::sync::Arc::clone(&shared);
+        assert!(!staging_is_exclusive(&shared), "first list owns the slice");
+
+        let second_version = std::sync::Arc::new(());
+        let second_list = std::sync::Arc::clone(&second_version);
+        assert!(!staging_is_exclusive(&second_version), "second list owns a distinct slice");
+        assert!(!std::sync::Arc::ptr_eq(&shared, &second_version));
+
+        drop(first_list);
+        assert!(staging_is_exclusive(&shared), "reuse becomes possible after list reset");
+        drop(second_list);
+        assert!(staging_is_exclusive(&second_version));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
