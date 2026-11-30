@@ -546,18 +546,25 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !set.get_or_insert_with(Default::default).insert(resource as usize) {
+    let new = {
+        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(Default::default).insert(resource as usize)
+    };
+    if !new {
         return;
     }
-    // Keep the resource-set lock through index publication so a concurrent
-    // forget cannot remove the resource and then have this insertion revive
-    // stale address metadata.
+    // Do resource lookup without the metadata lock: resource teardown can
+    // itself need that lock. Recheck membership before publishing so a
+    // concurrent forget cannot leave stale address metadata behind.
     if let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
+            let set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.as_ref().is_some_and(|set| set.contains(&(resource as usize))) {
+                return;
+            }
             let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
             let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
             by_resource.get_or_insert_with(HashMap::new).insert(resource as usize, at as u64);
