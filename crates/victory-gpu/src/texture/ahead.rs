@@ -377,7 +377,6 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 pending_jobs = JOBS.load(Relaxed),
                 "texture upload-ahead capacity after completed batch"
             );
-            );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
         for f in then.into_iter().flatten() {
