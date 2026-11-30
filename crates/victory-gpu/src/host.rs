@@ -1294,6 +1294,22 @@ mod tests {
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
     #[test]
+    fn local_video_memory_budget_survives_missing_non_local_query() {
+        let local = DXGI_QUERY_VIDEO_MEMORY_INFO {
+            Budget: 4096,
+            CurrentUsage: 1024,
+            ..Default::default()
+        };
+        assert_eq!(video_memory_values(&local, None), [4096, 1024, 0, 0]);
+        let shared = DXGI_QUERY_VIDEO_MEMORY_INFO {
+            Budget: 8192,
+            CurrentUsage: 2048,
+            ..Default::default()
+        };
+        assert_eq!(video_memory_values(&local, Some(&shared)), [4096, 1024, 8192, 2048]);
+    }
+
+    #[test]
     fn what_is_there_is_read_and_the_rest_is_zeros() {
         use windows_sys::Win32::System::Memory::*;
         const SIZE: usize = 0x8_0000;
@@ -10448,14 +10464,20 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        let (own, shared) = (own?, shared?);
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let own = own?;
+        // Local budget remains useful even if a Proton/DXGI implementation
+        // cannot report the non-local heap. The zero shared budget means
+        // "unknown/unavailable" to card_has_room; host commit pressure is
+        // independently handled by residency.rs.
+        Some(video_memory_values(&own, shared.as_ref()))
     }
 
-    /// Sample the local and non-local segments independently for the panel.
+    /// Sample the local and non-local segments independently. A missing
+    /// non-local query does not discard a valid local budget.
     fn sample_video_memory(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
         let groups = self.query_video_memory_groups();
-        let [Some(own), Some(shared)] = groups else { return groups };
+        let [Some(own), shared] = &groups else { return groups };
+        let shared_used = shared.as_ref().map_or(0, |info| info.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -10463,7 +10485,7 @@ impl Host {
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let now = [own.Budget, own.CurrentUsage, shared_used];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
@@ -10496,6 +10518,19 @@ impl Host {
         // native-Windows UMA documentation describing that segment as zero.
         let non_local = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
         [local, non_local]
+    }
+
+    /// Combines a required local segment with an optional non-local segment.
+    fn video_memory_values(
+        own: &DXGI_QUERY_VIDEO_MEMORY_INFO,
+        shared: Option<&DXGI_QUERY_VIDEO_MEMORY_INFO>,
+    ) -> [u64; 4] {
+        [
+            own.Budget,
+            own.CurrentUsage,
+            shared.map_or(0, |info| info.Budget),
+            shared.map_or(0, |info| info.CurrentUsage),
+        ]
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
