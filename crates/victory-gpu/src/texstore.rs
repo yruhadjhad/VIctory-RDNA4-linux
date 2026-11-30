@@ -269,7 +269,8 @@ fn store() -> Option<&'static Store> {
             );
             // Texture-store writes are optional cache work. Bound queued full-texture copies
             // so a slow disk cannot turn streaming into an unbounded host-memory queue.
-            // One job may be in progress and at most two more may wait here.\n            let (send, receive) = mpsc::sync_channel::<Job>(2);
+            // One job may be in progress and at most two more may wait here.
+            let (send, receive) = mpsc::sync_channel::<Job>(2);
             let to = folder.clone();
             std::thread::Builder::new()
                 .name("texture store".into())
@@ -345,7 +346,8 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     }
     let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob };
     // A full queue drops this cache-only write instead of stalling the render
-    // thread or retaining another potentially large copy of title texture data.\n    let _ = store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job);
+    // thread or retaining another potentially large copy of title texture data.
+    let _ = store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job);
 }
 
 /// A texture to keep ([`keep`]).
