@@ -1120,3 +1120,49 @@ Status: **tile-pool pending accounting implemented; existing residency and copy-
 - Texture-pool and tile-pool free/pending accounting: integrated without raising the 768-MiB texture cap or 1,536-MiB target reserve.
 
 Next: Stage 4 queue backpressure, pool fragmentation/retirement, unified telemetry and the full 260-file Rust/unsafe audit. Current audit count remains 16 / 260; continue by fully reading files, not merely counting keyword matches.
+
+
+## Stage 4A — Queue bounds, copy-queue failure handling and spare-pool retention (2026-11-30)
+
+Status: **targeted queue and retention work implemented; source review complete for the listed paths; build/test verification pending.**
+
+### Queue audit
+
+- `crates/victory-gpu/src/texstore.rs`: cache-only disk writes use `sync_channel(2)`, one worker job may be in progress, and enqueue uses `try_send`. A full queue drops optional cache work rather than stalling the render thread or retaining another full texture copy. Preserved.
+- `crates/victory-gpu/src/texture/ahead.rs`: speculative uploads are bounded by **96 MiB** in flight, **16 MiB / 64 textures** per batch, and **512 total queued/in-flight jobs**. Byte and job reservations use CAS loops. Failed copy jobs remain quarantined in `FAILED_WORKERS`; no change.
+- `crates/victory-gpu/src/queue/behind.rs`: asynchronous submit depth defaults to **64 runs** (configurable by `VICTORY_SUBMIT_DEPTH`), and presents default to **1 frame** (`VICTORY_SUBMIT_FRAMES`). The line waits for run/present limits. No change: the queue is deliberately allowed about two frames of work, and a tighter limit without frame-time measurements risks starving the GPU.
+- `crates/victory-gpu/src/host/upq.rs`: optional `VICTORY_UP_QUEUE` had a failure hole. If copy-list execution succeeded but the subsequent queue `Signal` failed, the old code could return the slot for reuse without a completion fence. The drawing-queue `Wait` fallback also ignored CPU fence-wait failure.
+
+### Changes
+
+- `crates/victory-gpu/src/host/upq.rs`
+  - Split copy-list recording from execution and fence signalling. A recording failure before execution may safely return the slot; after `ExecuteCommandLists`, a failed `Signal` now calls `host::fail()` and cannot return the slot.
+  - If the drawing queue cannot enqueue its wait, the CPU fallback must successfully block on `SetEventOnCompletion` and verify `GetCompletedValue()`. A failed wait or a device-removed sentinel fails closed.
+  - Added the completed-value query with an adjacent `// SAFETY:` invariant; it reads the queue's own host-owned fence.
+  - Bounded the optional queue's idle cache to **one free slot**, and retain a bounce buffer only when it is at most **64 MiB**. All return paths use the same `return_slot()` policy.
+  - Added per-frame telemetry for dropped free slots and the bounce-buffer bytes released.
+  - Added `spare_pool_keeps_one_slot_and_bounds_its_bounce_buffer`.
+- `crates/victory-gpu/src/host/send.rs`
+  - Reduced retained shadow-send memory from 768 MiB to **256 MiB** on limited-host-RAM systems (the target's 16-GiB laptop qualifies); normal-memory hosts retain the existing 768-MiB limit, and on-card mode retains 256 MiB.
+  - Added `limited_host_ram_keeps_a_smaller_shadow_send_pool`.
+  - Existing best-fit reuse and largest-first trimming remain unchanged.
+
+### Pool fragmentation review
+
+- `crates/victory-gpu/src/pool.rs` free ranges are ordered and adjacent ranges are coalesced on return. Texture blocks use the started/finished submission watermark, aliasing barriers for permitted unripe first use, and the existing resting delay.
+- `Ranges::take()` remains first-fit. No best-fit scan was introduced: there is no measured fragmentation trace showing it is a bottleneck, while scanning all free ranges would add CPU work to a hot allocation path.
+- Pool spare count, resting delay, and DirectStorage buffer reuse were preserved.
+
+### Unsafe review and verification
+
+- New unsafe operations in this substage: **1** (`ID3D12Fence::GetCompletedValue` in the upload-queue CPU fallback), with an adjacent SAFETY invariant. Existing queue/list/fence calls were split into narrower documented unsafe scopes.
+- The two existing `unsafe impl Send` invariants in `host/upq.rs` were re-read: `Slot` contains free-threaded D3D12 COM objects used by one submission at a time; `Queue` is moved as a value protected by the static queue mutex.
+- No unsafe code was added to `host/send.rs`.
+- Added tests: **2** (one upload-queue spare policy; one limited-host shadow-send retention policy).
+- The 260-file Rust inventory remains **16 / 260** files inspected in the existing ledger. The additional files above received focused queue/lifetime review but are not counted as fully audited until their complete unsafe and ownership paths are signed off.
+- `cargo check`, `cargo test`, `cargo clippy`: **not run**; no local Cargo runner or successful CI result is available.
+- No performance result is claimed. The upload queue is off by default in the 860M settings, so its changes only affect explicit `VICTORY_UP_QUEUE=1` runs. The shadow-send retention cap applies to the default send path.
+
+Rejected: unbounded retention of large copy-queue bounce buffers; returning a slot after an executed-but-unfenced copy; ignoring CPU fallback wait errors; tightening the async-submit queue depth without frame-time evidence; replacing first-fit with best-fit absent fragmentation measurements.
+
+Next Stage 4B: unified memory/upload/tile telemetry and continue the semantic `unsafe` audit beyond the initial 16-file inventory. Keep the full audit count conservative.
