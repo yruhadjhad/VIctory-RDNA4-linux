@@ -1210,7 +1210,42 @@ impl Queued {
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
 /// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+type Candidate = (u64, u32, u64);
+type Due = [Vec<Candidate>; 2];
+
+/// Keep the newest `limit` writes in a bounded min-heap.
+fn keep_newest(
+    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<Candidate>>,
+    item: Candidate,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(std::cmp::Reverse(item));
+    } else if heap.peek().is_some_and(|oldest| item > oldest.0) {
+        heap.pop();
+        heap.push(std::cmp::Reverse(item));
+    }
+}
+
+/// Keep the oldest `limit` writes in a bounded max-heap.
+fn keep_oldest(
+    heap: &mut std::collections::BinaryHeap<Candidate>,
+    item: Candidate,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(item);
+    } else if heap.peek().is_some_and(|newest| item < *newest) {
+        heap.pop();
+        heap.push(item);
+    }
+}
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
@@ -1301,14 +1336,20 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due_and_census(frame, true).0, max)
+        Self::in_order(self.all_due_and_census(frame, max).0, max)
     }
 
-    /// The due slots and the frame census from one traversal. The census was
-    /// previously a second full scan of the same BTreeMap on every texture
-    /// pass, even when only a few thousand entries could be served.
-    fn all_due_and_census(&self, frame: u64, collect_due: bool) -> (Due, [u64; 5]) {
-        let mut due = Due::default();
+    /// The due slots and frame census from one traversal. Candidate storage
+    /// never grows with the full backlog: rechecked slots retain their newest
+    /// `max`, while fresh slots retain only the newest/oldest extremes needed
+    /// by the alternating service order. The census still accounts for every
+    /// slot, but a 35,000-entry due backlog no longer creates 35,000 tuples.
+    fn all_due_and_census(&self, frame: u64, max: usize) -> (Due, [u64; 5]) {
+        let mut again = std::collections::BinaryHeap::new();
+        let mut fresh = Vec::with_capacity(max.min(4096));
+        let mut fresh_newest = std::collections::BinaryHeap::new();
+        let mut fresh_oldest = std::collections::BinaryHeap::new();
+        let mut fresh_overflow = false;
         let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
             if w.mapped > 0 {
@@ -1319,13 +1360,33 @@ impl TextureQueue {
             if w.due <= frame {
                 census[1] += 1;
                 census[4] = census[4].max(frame.saturating_sub(w.written));
-                if collect_due {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)]
-                        .push((w.written, index, w.write));
+                if max == 0 {
+                    continue;
+                }
+                let candidate = (w.written, index, w.write);
+                if w.looks > 0 || w.mapped > 0 {
+                    keep_newest(&mut again, candidate, max);
+                } else if fresh_overflow {
+                    keep_newest(&mut fresh_newest, candidate, max.div_ceil(2));
+                    keep_oldest(&mut fresh_oldest, candidate, max / 2);
+                } else {
+                    fresh.push(candidate);
+                    if fresh.len() > max {
+                        fresh_overflow = true;
+                        for item in fresh.drain(..) {
+                            keep_newest(&mut fresh_newest, item, max.div_ceil(2));
+                            keep_oldest(&mut fresh_oldest, item, max / 2);
+                        }
+                    }
                 }
             }
         }
-        (due, census)
+        let again: Vec<Candidate> = again.into_iter().map(|item| item.0).collect();
+        if fresh_overflow {
+            fresh.extend(fresh_newest.into_iter().map(|item| item.0));
+            fresh.extend(fresh_oldest);
+        }
+        ([again, fresh], census)
     }
 
     /// What TextureQueue::due says of due. Only the entries that
@@ -1506,7 +1567,7 @@ impl TextureQueue {
 
     /// For tests and callers that need only the frame census.
     fn census(&self, frame: u64) -> [u64; 5] {
-        self.all_due_and_census(frame, false).1
+        self.all_due_and_census(frame, 0).1
     }
 }
 
@@ -2209,7 +2270,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            textures.all_due_and_census(frame, max != 0)
+            textures.all_due_and_census(frame, max)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -6521,7 +6582,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.later(2, write2, 1, 4);
         let write4 = q.slots[&4].write;
         q.hold(4, write4, 20);
-        let (due, census) = q.all_due_and_census(5, true);
+        let (due, census) = q.all_due_and_census(5, 16);
         assert_eq!(TextureQueue::in_order(due, 16), q.due(5, 16));
         assert_eq!(census, q.census(5));
     }
@@ -6532,7 +6593,10 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         for i in 0..20_000u32 {
             q.written(i, u64::from(i), 0, false);
         }
-        let order: Vec<u32> = q.due(20_000, 8).into_iter().map(|d| d.0).collect();
+        let (bounded, census) = q.all_due_and_census(20_000, 8);
+        assert!(bounded[0].len() + bounded[1].len() <= 8, "candidate storage is capped before ordering");
+        assert_eq!(census, [20_000, 20_000, 0, 0, 19_999]);
+        let order: Vec<u32> = TextureQueue::in_order(bounded, 8).into_iter().map(|d| d.0).collect();
         assert_eq!(order, [19_999, 0, 19_998, 1, 19_997, 2, 19_996, 3]);
     }
 
