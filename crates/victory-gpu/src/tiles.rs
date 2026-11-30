@@ -137,6 +137,10 @@ fn free_pool_bytes(capacity: u64, given: u64, pending: u64) -> u64 {
     capacity.saturating_sub(given).saturating_sub(pending)
 }
 
+pub(crate) fn pending_overflow(free_capacity: u64, pending: u64) -> u64 {
+    pending.saturating_sub(free_capacity)
+}
+
 /// Free tile-heap capacity, excluding both mapped and in-progress runs.
 pub(crate) fn pool_room() -> u64 {
     pool_room_for_pending(pending_bytes())
@@ -210,6 +214,8 @@ mod tile_pool_accounting_tests {
         assert_eq!(free_pool_bytes(64, 16, 8), 40);
         assert_eq!(free_pool_bytes(64, 64, 0), 0);
         assert_eq!(free_pool_bytes(64, 48, 32), 0);
+        assert_eq!(super::pending_overflow(64, 40), 0);
+        assert_eq!(super::pending_overflow(64, 80), 16);
     }
 }
 
