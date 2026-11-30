@@ -657,8 +657,8 @@ impl Tiled {
             let began = std::time::Instant::now();
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // allocation.runs.len() ranges whose counts add up to `tiles`, in
+            // three arrays of that length that live through the call.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
