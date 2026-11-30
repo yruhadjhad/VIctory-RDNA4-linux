@@ -31,6 +31,8 @@ export VICTORY_SETTINGS_FILE="$REPO_DIR/scripts/linux/settings-860m.sh"
 export GAMESCOPE=0
 export WINEDEBUG="${WINEDEBUG:--all}"
 export VICTORY_D3D12_DEBUG="${VICTORY_D3D12_DEBUG:-0}"
+# Keep the cross-build from competing too aggressively with the 16 GiB APU host.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export RUST_BACKTRACE=1
 
 LOG_FILE="$VICTORY_DIR/logs/860m-diag-$(date +%Y%m%d-%H%M%S).log"
