@@ -1971,7 +1971,7 @@ pub(crate) fn card_has_room(
     target_room: u64,
     percent: u64,
 ) -> Option<bool> {
-    card_has_room_with_pending(memory, pool_room, buffer_room, target_room, 0, percent)
+    card_has_room_with_pending(memory, pool_room, buffer_room, target_room, 0, 0, percent)
 }
 
 #[cfg(any(windows, test))]
@@ -1980,7 +1980,8 @@ fn card_has_room_with_pending(
     pool_room: u64,
     buffer_room: u64,
     target_room: u64,
-    pending_bytes: u64,
+    pending_local_bytes: u64,
+    pending_shared_bytes: u64,
     percent: u64,
 ) -> Option<bool> {
     memory.map(|[budget, used, shared_budget, shared_used]| {
@@ -1989,12 +1990,12 @@ fn card_has_room_with_pending(
             .saturating_sub(pool_room)
             .saturating_add(buffer_room)
             .saturating_add(target_room)
-            .saturating_add(pending_bytes);
+            .saturating_add(pending_local_bytes);
         let local_has_room = accounted < budget / 100 * ceiling;
         // On unified-memory APUs, DXGI also reports a separate non-local
-        // budget. Pending host textures must fit both segments too.
+        // budget. Pending host and tile allocations must fit the shared segment.
         let shared_has_room = shared_budget == 0
-            || shared_used.saturating_add(pending_bytes) < shared_budget / 100 * ceiling;
+            || shared_used.saturating_add(pending_shared_bytes) < shared_budget / 100 * ceiling;
         local_has_room && shared_has_room
     })
 }
@@ -2006,23 +2007,30 @@ mod pending_admission_tests {
     #[test]
     fn pending_texture_bytes_respect_local_budget_headroom() {
         let memory = Some([1000, 700, 0, 0]);
-        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 80), Some(true));
-        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 80), Some(false));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 100, 80), Some(false));
     }
 
     #[test]
     fn pending_texture_bytes_respect_shared_budget_headroom() {
         let memory = Some([1000, 100, 1000, 700]);
-        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 80), Some(true));
-        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 80), Some(false));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 100, 80), Some(false));
     }
 
     #[test]
     fn pending_texture_bytes_are_in_addition_to_pool_and_target_accounting() {
         let memory = Some([1000, 750, 0, 0]);
-        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 149, 80), Some(true));
-        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 150, 80), Some(false));
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 149, 149, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 150, 150, 80), Some(false));
     }
+    #[test]
+    fn pending_tile_bytes_consume_shared_headroom_without_double_counting_local_pool() {
+        let memory = Some([1000, 100, 1000, 700]);
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 0, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 0, 100, 80), Some(false));
+    }
+
 }
 
 #[cfg(windows)]
@@ -2047,9 +2055,19 @@ impl Drop for FilledTextureReservation {
 }
 
 #[cfg(windows)]
-fn filled_texture_room(memory: Option<[u64; 4]>, pending_bytes: u64) -> bool {
+fn texture_room_with_pending(
+    memory: Option<[u64; 4]>,
+    pending_filled_bytes: u64,
+    pending_tile_bytes: u64,
+) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    let filled = filled_texture_bytes().saturating_add(pending_bytes);
+    let filled = filled_texture_bytes()
+        .saturating_add(pending_filled_bytes)
+        .saturating_add(pending_tile_bytes);
+    let pool_room = crate::pool::texture_room().saturating_add(
+        crate::tiles::pool_room_for_pending(pending_tile_bytes),
+    );
+    let pending_shared = pending_filled_bytes.saturating_add(pending_tile_bytes);
     if let Some(limit) = texture_budget_bytes() {
         if filled >= limit {
             return false;
@@ -2057,10 +2075,11 @@ fn filled_texture_room(memory: Option<[u64; 4]>, pending_bytes: u64) -> bool {
         return match memory {
             Some(_) => card_has_room_with_pending(
                 memory,
-                crate::pool::texture_room(),
+                pool_room,
                 crate::shadow::card_room_kept(),
                 targets_room_kept(),
-                pending_bytes,
+                pending_filled_bytes,
+                pending_shared,
                 room_percent(),
             )
             .unwrap_or(false),
@@ -2074,15 +2093,21 @@ fn filled_texture_room(memory: Option<[u64; 4]>, pending_bytes: u64) -> bool {
     match memory {
         Some(_) => card_has_room_with_pending(
             memory,
-            crate::pool::texture_room(),
+            pool_room,
             crate::shadow::card_room_kept(),
             targets_room_kept(),
-            pending_bytes,
+            pending_filled_bytes,
+            pending_shared,
             room_percent(),
         )
         .unwrap_or(false),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn filled_texture_room(memory: Option<[u64; 4]>, pending_filled_bytes: u64) -> bool {
+    texture_room_with_pending(memory, pending_filled_bytes, crate::tiles::pending_bytes())
 }
 
 #[cfg(windows)]
@@ -2114,9 +2139,9 @@ fn reserve_filled_texture(
 
 #[cfg(windows)]
 fn filled_texture_bytes_with_reservations() -> u64 {
-    filled_texture_bytes().saturating_add(
-        RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire),
-    )
+    filled_texture_bytes()
+        .saturating_add(RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire))
+        .saturating_add(crate::tiles::pending_bytes())
 }
 
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
