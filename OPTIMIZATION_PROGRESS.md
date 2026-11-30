@@ -479,3 +479,33 @@ Structural impact:
 - No unsafe code added or modified.
 - Verification: test added, not executed locally by explicit user direction.
 
+
+
+### Stage 8 follow-up — Host-written publication/teardown lock order
+
+Commit: `82a20346963e7f5cd65345a2c025797de1974e53`
+
+The resource metadata lookup is now performed outside the host-written metadata lock to avoid holding that lock across resource-table access. Publication then rechecks that the resource remains registered before inserting the reverse-index and address entries. Teardown uses the same lock order. This closes the stale-reinsertion race without holding a global metadata lock across the resource lookup.
+
+## Newly generated Stage 32 — Fence-gated staging-buffer reuse
+
+Status: **investigation required; no code change yet.**
+
+Files/functions to audit:
+- `crates/victory-gpu/src/texture.rs`: `Staging`, `Staging::refresh_timed()`, `Staging::detile()`, `PreludeUpload::record()`, `staging()`, `let_go_idle()`.
+- `crates/victory-gpu/src/host.rs`: `Host::submit()`, `STARTED`, `FINISHED`, list reset and fence completion.
+
+Potential hazard:
+- A `PreludeUpload` retains an `Arc<Staging>` until its host list is reset after GPU completion.
+- The global `STAGING` map can hand the same `Arc<Staging>` to a later submission.
+- `Staging::refresh_timed()` writes the mapped upload buffer under the CPU-side `last` mutex, but that mutex does not itself prove that an earlier GPU copy from the same buffer has completed.
+- The host submission path can keep multiple submissions in flight. If a later submission detects changed title texture memory and rewrites the same staging mapping before the earlier GPU copy has consumed it, this could be a CPU-write/GPU-read hazard.
+- This is a source-level risk, not yet a proven runtime fault. Verify all queue ordering and deferred-list lifetimes before changing it.
+
+Candidate resolution:
+- Track the last host submission that reads each staging buffer.
+- If changed texture data must be written while that submission is still in flight, use a distinct backing-buffer version and retain the old pool piece/resource until its fence completes.
+- Bound the number and bytes of staging versions by the actual in-flight submission limit; do not blindly allocate a new buffer every frame for unchanged textures.
+- Add a stress test that repeatedly updates the same texture across overlapping submissions and verifies that no staging allocation is reused before its fence.
+- Do not introduce raw-pointer mutation or a new unsafe fast path until the ownership model is explicit.
+
