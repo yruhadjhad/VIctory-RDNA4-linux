@@ -132,3 +132,11 @@ periods. Further changes to these subsystems require measurements showing the re
 hot path, rather than replacing existing concurrency and coherency rules speculatively.
 
 No Windows or Fedora build/runtime benchmark has yet been run for these latest changes.
+
+
+## Wine syscall profiling
+
+Added `scripts/linux/profile-wine-syscalls.sh` to summarize futex, ioctl, virtual-memory,
+file-I/O, event and process syscalls across the Proton/Wine process tree. Its output is
+diagnostic only because ptrace perturbs timings. The report should guide targeted changes;
+normal untraced runs remain the source of FPS/frame-time measurements.
