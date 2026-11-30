@@ -842,13 +842,22 @@ pub(crate) extern "system" fn allocation_info(
     count: u32,
     descs: *const ResourceDesc,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count != 0 && descs.is_null() {
+        // Invalid input: preserve the documented unknown-size result.
+        // SAFETY: checked non-null; the caller supplies the output slot.
+        unsafe { out.write(AllocationInfo { size: u64::MAX, alignment: 0 }) };
+        return out;
+    }
+    let descs = if count == 0 {
         &[][..]
     } else {
-        // SAFETY: the title passes `count` descriptions.
+        // SAFETY: the title passes count initialized descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    // SAFETY: the caller passes room for the value.
+    // SAFETY: checked non-null; the caller supplies room for the value.
     unsafe { out.write(place(descs.iter(), |_, _| ())) };
     out
 }
@@ -880,19 +889,28 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count != 0 && descs.is_null() {
+        // Invalid input: preserve the documented unknown-size result.
+        // SAFETY: checked non-null; the caller supplies the output slot.
+        unsafe { out.write(AllocationInfo { size: u64::MAX, alignment: 0 }) };
+        return out;
+    }
+    let descs = if count == 0 {
         &[][..]
     } else {
-        // SAFETY: the title passes `count` descriptions.
+        // SAFETY: the title passes count initialized descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     let total = place(descs.iter().map(|d| &d.desc), |i, info| {
         if !each.is_null() {
-            // SAFETY: the title passes room for `count` entries.
+            // SAFETY: the title passes room for count entries.
             unsafe { each.add(i).write(info) };
         }
     });
-    // SAFETY: the caller passes room for the value.
+    // SAFETY: checked non-null; the caller supplies room for the value.
     unsafe { out.write(total) };
     out
 }
