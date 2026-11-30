@@ -649,3 +649,48 @@ Commit:
 New follow-up:
 - Stage 1B — Add a real multi-command-list regression test that holds the first GPU submission behind a controllable D3D12 fence, proves the second list receives a different staging allocation, then proves the first allocation becomes reusable only after completion/reset. The current unit test verifies the ownership gate deterministically but does not itself execute two D3D12 command lists.
 - Stage 1C — Add staging-version bytes to residency/admission telemetry so the correctness-driven overlap allocation cannot silently exceed the existing memory caps.
+
+
+## Stage 2 — Incremental texture scheduling completion (bounded candidate phase)
+
+Status: **partial implementation; due-candidate memory is now bounded before ordering. Full incremental indexing, stale cancellation under pressure, and CPU-time budgeting remain open.**
+
+Files/functions changed:
+- `crates/victory-gpu/src/descriptor/host.rs`
+- Added `Candidate`, `keep_newest()`, and `keep_oldest()`.
+- Changed `TextureQueue::all_due_and_census()` to accept the caller's maximum result count and retain only:
+  - the newest `max` rechecked candidates;
+  - for fresh candidates, the newest `ceil(max/2)` and oldest `floor(max/2)` entries once the fresh backlog exceeds the cap;
+  - all fresh candidates only when their count is at most `max`.
+- Updated `TextureQueue::due()`, `TextureQueue::census()`, `HostHeap::texture_slots_due()`, and direct tests for the new bounded interface.
+- Extended the 20,000-entry backlog test to assert candidate storage is at most 8 entries before final ordering, while preserving the newest/oldest alternating result and full census.
+
+Structural impact:
+- The queue still traverses every slot to produce the full census, so time complexity remains O(total queued slots).
+- Candidate tuple storage is now O(max) rather than O(number of due slots). For a 35,000-entry backlog with max=4,096, the candidate phase no longer materializes all 35,000 tuples.
+- The ordering policy remains: previously rechecked entries first, then fresh newest/oldest alternation.
+- No unsafe code added or modified. No GPU allocation or budget values changed.
+- No CPU-time or frame-time improvement is claimed; the full census traversal remains a hotspot.
+
+Rejected / deferred designs:
+- Sorting the entire due set remains rejected; bounded heaps now select only candidates needed by the output cap.
+- Dropping entries merely because the GPU budget is pressured is not implemented: a slot can still represent a live descriptor whose texture must be revisited. Safe stale cancellation needs an authoritative slot-generation/write check and must not discard current writes.
+- A due-frame index and incremental census counters are deferred until all mutation paths (`insert`, `take_out`, `later`, `hold`, `room`, `partly`, `recheck`, and restore/write paths) can update them atomically under the queue lock.
+
+Verification:
+- Added/updated structural unit assertions, including the 20,000-entry case; **not executed**.
+- `cargo check --workspace --all-targets`: **not run**; no Cargo execution environment is available through the connected GitHub interface.
+- `cargo test --workspace`: **not run**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **not run**.
+- No benchmark or runtime result is claimed.
+
+Rust unsafe audit progress: **16 / 260 files inspected; 244 remain unaudited**. This stage added no unsafe code and does not increase the audited-file count.
+
+Commit:
+- Bounded candidate collection and backlog assertion: `b400ed26ec8f2abd7c6efe1d050656ce29ed7cba`.
+
+Generated follow-up stages:
+- Stage 2A — Incremental due-frame index with exact updates on every queue mutation; eliminate scanning not-yet-due slots.
+- Stage 2B — Incremental census counters for total, due, looked-at, and partially mapped slots; retain periodic reconciliation to detect counter drift.
+- Stage 2C — Pressure-aware stale candidate validation by slot write-generation; discard only superseded work, never current descriptor state.
+- Stage 2D — Explicit per-frame scheduling work budget (candidate inspections and/or elapsed CPU budget) with fair continuation across frames; preserve priority and prevent starvation.
