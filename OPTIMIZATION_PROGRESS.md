@@ -285,3 +285,35 @@ No new unsafe code was introduced. The new unsafe writes are narrowly scoped aft
 - Verify all raw-pointer output arrays, zero-length slices, pointer arithmetic, COM reference counts, mapped upload pointers, and GPU resource retention through fence completion.
 - Do not add new unsafe fast paths until this audit and a measured hot-path justification exist.
 
+
+
+### Stage 20 — Upload-ahead failure semantics and publication race
+
+Status: **implemented conservatively; static review only.**
+
+Files/functions:
+- `crates/victory-gpu/src/texture/ahead.rs`
+  - `claim()`, `send()`, `listed()`, `Worker::work()`, `finish()`
+  - Added a global copy-queue failure latch and retained failed worker objects.
+- `crates/victory-gpu/src/texture.rs`
+  - `upload_from()` now skips a competing graphics-list upload when the copy queue has completed or still owns the pending upload.
+
+Commits:
+- Publication/fallback synchronization: `4376e8a831cee2b89cac20019ab19fd44fc0731a`
+- Avoid duplicate list upload: `aa8e891b5f82a8514b2099b792ebcc5e4319cadb`
+- Do not mark failed copies complete; pin worker resources: `a16b2251b1c298698e685489c7d6fbc6ec175b91`
+
+Findings and behavior:
+- Before this change, `claim()` set PENDING before constructing and publishing the job. A concurrent list could observe PENDING before the job appeared in `ON_THEIR_WAY`, fail to wait for it, and record a competing upload.
+- `listed()` now waits for PENDING to become DONE or LISTED, including the pre-publication window. Claim failure paths notify waiters. A list no longer races a copy-queue upload for the same texture.
+- Before this change, `Worker::work()` logged a failed `copy()` and unconditionally called `finish()`. That marked the texture uploaded, released its staging reservation, invoked descriptor-flip callbacks, and dropped resource references even though the copy had not been confirmed complete.
+- The worker now calls `finish()` only after the command queue submission and blocking fence completion both succeed. On any copy/fence error, it latches the upload-ahead path failed and retains the worker plus all jobs still held by `ON_THEIR_WAY`/`QUEUE`. This intentionally favors lifetime safety over recovery: completion is unknown, so the runtime must not claim success or release potentially in-flight resources. Further speculative uploads are disabled.
+- This failure path can retain up to the bounded pending set until process exit. It is a fail-safe for device-loss conditions, not a recovery mechanism. A future stage must distinguish definitely pre-submit failures from post-submit/unknown-completion failures before implementing fallback.
+- No GPU memory or GTT savings are claimed. Queue cardinality remains bounded by 512 jobs and the existing byte cap. The main texture queue is unaffected.
+- No unsafe code added. Worker retention relies on the existing `unsafe impl Send for Worker` and the worker's thread-exclusive command allocator/list/fence ownership.
+- Verification: not executed locally by explicit user direction.
+
+### Stage 2 audit checkpoint
+
+The high-risk source review and the defensive FFI patch above are committed, but Stage 2 remains **in progress**. The audit has not yet covered all unsafe blocks in all 260 Rust files. The line-count inventory above is partial. No blanket claim of unsafe soundness is made.
+
