@@ -1307,14 +1307,57 @@ impl TextureQueue {
         due
     }
 
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
+    /// What TextureQueue::due says of due. Only the entries that
+    /// can be returned are sorted: a busy scene can have tens of thousands
+    /// due, while the pass normally serves at most 4,096.
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+
+        // Re-looked-at slots always precede fresh ones. Keep only the newest
+        // max candidates before sorting, instead of sorting the whole queue.
+        if again.len() > max {
+            let _ = again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        let remaining = max.saturating_sub(again.len()).min(fresh.len());
+        if remaining == 0 {
+            return again.into_iter().map(|(_, index, write)| (index, write)).collect();
+        }
+
+        // Fresh entries alternate newest and oldest. When there are more
+        // than fit, select the newest ceil(n/2) and oldest floor(n/2) in
+        // linear time, then sort only that bounded selection.
+        if fresh.len() > remaining {
+            let newest = remaining.div_ceil(2);
+            let oldest = remaining / 2;
+            let (newest_items, _, older_items) = fresh.select_nth_unstable_by(newest, newest_first);
+            let mut selected = Vec::with_capacity(remaining);
+            selected.extend_from_slice(newest_items);
+            if oldest > 0 {
+                if older_items.len() >= oldest {
+                    let old_start = older_items.len() - oldest;
+                    let (_, pivot, oldest_items) = older_items.select_nth_unstable_by(old_start, newest_first);
+                    selected.push(*pivot);
+                    selected.extend_from_slice(oldest_items);
+                } else {
+                    // The first pivot plus every item after it are the
+                    // complete oldest tail when the split is only one item
+                    // larger than the requested selection.
+                    selected.extend_from_slice(older_items);
+                }
+            }
+            selected.sort_unstable_by(newest_first);
+            fresh = selected;
+        } else {
+            fresh.sort_unstable_by(newest_first);
+        }
+
+        let mut order: Vec<(u32, u64)> = again.into_iter().map(|(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -1324,7 +1367,6 @@ impl TextureQueue {
                 order.push((fresh[old].1, fresh[old].2));
             }
         }
-        order.truncate(max);
         order
     }
 
@@ -6443,6 +6485,16 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(7, 4, 4, false);
         q.recheck(7, q.due(4, 10)[0].1, 5, (0x1000, 0x2000), 6, 0, 4, false);
         assert_eq!(q.checked(7).map(|c| c.5), Some(false));
+    }
+
+    #[test]
+    fn a_large_texture_backlog_selects_newest_and_oldest_without_sorting_all() {
+        let mut q = TextureQueue::default();
+        for i in 0..20_000u32 {
+            q.written(i, u64::from(i), 0, false);
+        }
+        let order: Vec<u32> = q.due(20_000, 8).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [19_999, 0, 19_998, 1, 19_997, 2, 19_996, 3]);
     }
 
     /// The queue of textures picked by index serves the slots looked at
