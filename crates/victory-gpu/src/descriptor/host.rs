@@ -1301,16 +1301,31 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.all_due_and_census(frame, true).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
+    /// The due slots and the frame census from one traversal. The census was
+    /// previously a second full scan of the same BTreeMap on every texture
+    /// pass, even when only a few thousand entries could be served.
+    fn all_due_and_census(&self, frame: u64, collect_due: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+                if collect_due {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)]
+                        .push((w.written, index, w.write));
+                }
+            }
         }
-        due
+        (due, census)
     }
 
     /// What TextureQueue::due says of due. Only the entries that
@@ -1489,23 +1504,9 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
+    /// For tests and callers that need only the frame census.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.all_due_and_census(frame, false).1
     }
 }
 
@@ -2208,7 +2209,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.all_due_and_census(frame, max != 0)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -6508,6 +6509,19 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(!q.slots.contains_key(&7), "completion removes the queued slot");
         assert!(!q.held.contains_key(&7));
         assert!(q.slots.is_empty());
+    }
+
+    #[test]
+    fn due_list_and_census_are_consistent_from_one_snapshot() {
+        let mut q = TextureQueue::default();
+        for i in 0..32u32 {
+            q.written(i, u64::from(i), u64::from(i % 3), false);
+        }
+        q.later(2, q.slots[&2].write, 1, 4);
+        q.hold(4, q.slots[&4].write, 20);
+        let (due, census) = q.all_due_and_census(5, true);
+        assert_eq!(TextureQueue::in_order(due, 16), q.due(5, 16));
+        assert_eq!(census, q.census(5));
     }
 
     #[test]
