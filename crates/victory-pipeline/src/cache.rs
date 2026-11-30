@@ -1,7 +1,7 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -190,20 +190,25 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
-        let conv = Arc::new(Upper { version: 1, runs: AtomicUsize::new(0) });
+        let conv = Arc::new(Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        });
         let barrier = Arc::new(Barrier::new(8));
-        let threads: Vec<_> = (0..8).map(|_| {
-            let cache = cache.clone();
-            let conv = Arc::clone(&conv);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                // Keep the first converter active long enough for the other
-                // callers to queue behind the same-key gate.
-                let slow = SlowUpper { inner: &*conv };
-                cache.get_or_convert(&slow, b"shared shader").unwrap()
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let conv = Arc::clone(&conv);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    // Keep the first converter active long enough for the other
+                    // callers to queue behind the same-key gate.
+                    let slow = SlowUpper { inner: &conv };
+                    cache.get_or_convert(&slow, b"shared shader").unwrap()
+                })
             })
-        }).collect();
+            .collect();
         let paths: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert!(paths.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
@@ -214,8 +219,14 @@ mod tests {
     }
 
     impl Converter for SlowUpper<'_> {
-        fn id(&self) -> &'static str { self.inner.id() }
-        fn version(&self) -> u32 { self.inner.version() }
+        fn id(&self) -> &'static str {
+            self.inner.id()
+        }
+
+        fn version(&self) -> u32 {
+            self.inner.version()
+        }
+
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             self.inner.runs.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -225,7 +236,10 @@ mod tests {
 
     #[test]
     fn prefixed_key_matches_a_concatenated_key() {
-        let conv = Upper { version: 7, runs: AtomicUsize::new(0) };
+        let conv = Upper {
+            version: 7,
+            runs: AtomicUsize::new(0),
+        };
         let joined = [b"prefix".as_slice(), b"payload"].concat();
         assert_eq!(
             CacheKey::new_prefixed(&conv, b"prefix", b"payload"),
@@ -237,8 +251,13 @@ mod tests {
     fn prefixed_conversion_receives_only_the_payload() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
-        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
-        let path = cache.get_or_convert_prefixed(&conv, b"key-prefix", b"payload").unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let path = cache
+            .get_or_convert_prefixed(&conv, b"key-prefix", b"payload")
+            .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"PAYLOAD");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
