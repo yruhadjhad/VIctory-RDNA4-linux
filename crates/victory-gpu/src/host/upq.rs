@@ -165,10 +165,10 @@ pub(super) unsafe fn send(
         slot.bounce = Some((made, size));
     }
     let (bounce, _) = slot.bounce.clone()?;
-    // SAFETY: the slot's last submission has run (it came back with its
-    // plan); the caller's for the buffers.
-    let recorded = unsafe {
-        (|| -> windows::core::Result<()> {
+    // SAFETY: the slot's previous drawing submission has completed (the
+    // slot returned to q.free with that plan), and the caller's buffers live.
+    let command_list = unsafe {
+        (|| -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
@@ -177,26 +177,54 @@ pub(super) unsafe fn send(
                 at += bytes.next_multiple_of(256);
             }
             slot.list.Close()?;
-            q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
-            q.sent += 1;
-            q.queue.Signal(&q.fence, q.sent)?;
-            Ok(())
+            windows::core::Interface::cast(&slot.list)
         })()
     };
-    if let Err(e) = recorded {
-        // (Nothing waits for a copy that was not sent.)
-        tracing::warn!(error = %e, "what goes up to copies in the card's memory could not go on the copy queue: as before");
-        q.free.push(slot);
-        STATS[3].fetch_add(1, Relaxed);
-        return None;
+    let command_list = match command_list {
+        Ok(list) => list,
+        Err(e) => {
+            // No command list was submitted, so returning this slot is safe.
+            tracing::warn!(error = %e, "what goes up to copies in the card's memory could not be recorded: as before");
+            q.free.push(slot);
+            STATS[3].fetch_add(1, Relaxed);
+            return None;
+        }
+    };
+    // SAFETY: the command list is closed, belongs to this slot, and is
+    // submitted to the copy queue that owns the fence below.
+    unsafe { q.queue.ExecuteCommandLists(&[Some(command_list)]) };
+    let Some(next_fence) = q.sent.checked_add(1) else {
+        super::fail(format_args!("copy-queue fence counter overflow"));
+    };
+    q.sent = next_fence;
+    // SAFETY: q.queue and q.fence are the queue/fence pair created together.
+    if let Err(e) = unsafe { q.queue.Signal(&q.fence, q.sent) } {
+        // The list was already submitted. Without a successful signal there
+        // is no completion proof, so the slot must never return to q.free.
+        super::fail(format_args!("copy-queue submission {} could not be fenced ({e})", q.sent));
     }
-    // SAFETY: a fence of ours that the copy queue signals.
+    // SAFETY: drawing and the copy queue/fence are live host-owned queues.
     if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
-        // The drawing queue cannot be made to wait: wait here, so that
-        // what follows still finds the bytes.
+        // The drawing queue cannot be made to wait: wait on the CPU before
+        // recording any draw-side read of the bounce buffer.
         tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-        // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+        // SAFETY: a null event makes SetEventOnCompletion block until q.sent.
+        if let Err(wait_error) = unsafe {
+            q.fence.SetEventOnCompletion(
+                q.sent,
+                windows::Win32::Foundation::HANDLE::default(),
+            )
+        } {
+            super::fail(format_args!("CPU fallback could not wait for copy-queue fence {} ({wait_error})", q.sent));
+        }
+        // SAFETY: a plain query of the queue's own fence.
+        let completed = unsafe { q.fence.GetCompletedValue() };
+        if !super::fence_completed(q.sent, completed) {
+            super::fail(format_args!(
+                "copy-queue CPU fallback returned before fence {} completed (completed {completed})",
+                q.sent
+            ));
+        }
     }
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
