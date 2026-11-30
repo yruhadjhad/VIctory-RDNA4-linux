@@ -1,13 +1,13 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
 //!
-//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
-//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
-//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
-//! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
-//! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
-//! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
-//! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
-//! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
+//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a).
+//! Only with `VICTORY_RESIDENCY=1` ([`on`]) is system memory sampled once a
+//! second. Larger hosts enter pressure at 3 GiB physical / 4 GiB commit
+//! headroom; limited hosts (32 GiB RAM or less, or
+//! `VICTORY_RESIDENCY_LIMITED=1`) enter at 4 / 6 GiB and recover above 6 / 8.
+//! During pressure, speculative texture prefetch is capped at 64 MiB per frame
+//! on larger hosts and 8 MiB on limited hosts; critical limited-host pressure
+//! cuts it to 2 MiB. New staging growth also keeps a larger commit reserve.
 //! Off, nothing here changes anything, except that for 500 ms after the card
 //! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
 use std::sync::OnceLock;
@@ -187,8 +187,9 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (<1.5 GiB normally,
+/// <2.5 GiB on limited hosts) or an allocation just failed with
+/// `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
@@ -200,6 +201,8 @@ pub(crate) fn critical_commit() -> bool {
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
+/// Limited hosts use a smaller ceiling because 64 MiB per frame can still
+/// permit nearly a GiB per second of speculative uploads.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     if critical {
         bytes.min(if limited { 2 << 20 } else { 16 << 20 })
