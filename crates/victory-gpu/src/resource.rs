@@ -1872,19 +1872,16 @@ fn sweep_for_texture_budget(
 }
 
 /// Whether more host copies of textures the title fills may be made for
-/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
-#[cfg(windows)]
-pub(crate) /// Whether the card has room after accounting for reusable texture-pool
-/// blocks and memory the title's render targets and buffer mirrors may need.
+/// shaders that pick textures by index (`draw.rs` `heap_textures`).
 /// The explicit texture-copy cap is an additional limit, not a replacement
-/// for the adapter budget check.
+/// for the adapter budget check. Account for reusable texture-pool blocks,
+/// buffer mirrors, and memory reserved for render targets.
+///
+/// When DXGI reports budgets, both local and non-local segments must retain
+/// the configured headroom. A missing budget is handled by the caller's
+/// conservative fallback.
 #[cfg(any(windows, test))]
-fn card_has_room(
+pub(crate) fn card_has_room(
     memory: Option<[u64; 4]>,
     pool_room: u64,
     buffer_room: u64,
