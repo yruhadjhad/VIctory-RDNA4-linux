@@ -108,6 +108,10 @@ static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None
 /// before it. This monotonic capacity makes those racing old indices safe.
 static MAX_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
+fn map_capacity(count: usize) -> usize {
+    MAX_SLOTS.fetch_max(count, AcqRel).max(count)
+}
+
 /// A placed shader-visible view heap of `count` records at `start`: the
 /// first such is the one whose slots are marked. Whether it is.
 pub(crate) fn adopt(start: u64, count: u32) -> bool {
@@ -121,7 +125,7 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let capacity = MAX_SLOTS.fetch_max(count, AcqRel).max(count);
+    let capacity = map_capacity(count);
     let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
     // These arrays are intentionally leaked: patched title stores can still
     // be marking while the heap changes. Keep the published allocation at
@@ -866,5 +870,18 @@ mod tests {
 
         let_go(start);
         WRITERS.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_map_capacity_never_shrinks_across_heap_replacement() {
+        let large = map_capacity(4096);
+        let small = map_capacity(128);
+        assert!(large >= 4096);
+        assert!(small >= large);
     }
 }
