@@ -704,7 +704,7 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done.into_iter().map(|entry| entry.object).collect::<Vec<_>>());
+        drop(done);
     }
 }
 
