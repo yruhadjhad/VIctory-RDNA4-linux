@@ -29,7 +29,7 @@ echo "Prefix:     $WINEPREFIX"
 export TITLE_EXE VICTORY_DIR PROTON_DIR WINEPREFIX
 export VICTORY_SETTINGS_FILE="$REPO_DIR/scripts/linux/settings-860m.sh"
 export GAMESCOPE=0
-export WINEDEBUG="${WINEDEBUG:--all}"
+export WINEDEBUG="${WINEDEBUG_OVERRIDE:--all}"
 export VICTORY_D3D12_DEBUG="${VICTORY_D3D12_DEBUG:-0}"
 # Keep the cross-build from competing too aggressively with the 16 GiB APU host.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
