@@ -546,26 +546,22 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
-    // Diagnostics (run 177): where its title memory is, for placed views
-    // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !set.get_or_insert_with(Default::default).insert(resource as usize) {
+        return;
+    }
+    // Keep the resource-set lock through index publication so a concurrent
+    // forget cannot remove the resource and then have this insertion revive
+    // stale address metadata.
+    if let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_BY_RESOURCE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(HashMap::new)
-                .insert(resource as usize, at as u64);
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            by_resource.get_or_insert_with(HashMap::new).insert(resource as usize, at as u64);
+            by_address.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
 }
@@ -647,14 +643,12 @@ pub(crate) fn forget(resource: usize) {
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
-    // Its memory may be given to other textures now. Use the reverse index
-    // rather than scanning every host-written texture on each resource drop.
-    {
-        let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(by_resource) = by_resource.as_mut() {
-            remove_host_written_at(by_resource, &mut by_address, resource);
-        }
+    // Keep the set lock until the reverse-index removal completes; host_written
+    // takes the same lock order before publishing any new address entry.
+    let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(by_resource) = by_resource.as_mut() {
+        remove_host_written_at(by_resource, &mut by_address, resource);
     }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
