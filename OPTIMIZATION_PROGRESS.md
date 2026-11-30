@@ -604,3 +604,48 @@ Not complete:
 - Stress tests and runtime performance measurements remain unexecuted.
 
 This ledger intentionally distinguishes confirmed source changes from outstanding work. No campaign-complete claim is authorized until the remaining items have actual source fixes, regression coverage, and available CI results. User-side runtime testing is still deferred until the source campaign is ready.
+
+
+## Stage 1 — Fence-safe staging reuse (2026-11-30)
+
+Status: **allocation-version isolation implemented; source-level fence lifetime verified; runtime and Cargo verification pending.**
+
+Files/functions changed:
+- `crates/victory-gpu/src/texture.rs`
+- Added `staging_is_exclusive()`.
+- Updated `staging()` to reuse the table's current allocation only when the global staging map is its sole strong owner. If any command list or other holder retains the prior `Arc<Staging>`, a fresh staging allocation/version is created and installed in the map. The old version remains owned by the command list that recorded its GPU copy.
+- Added `staging_versions_are_not_reused_while_lists_own_them`, a deterministic ownership/version-isolation unit test.
+
+Fence/lifetime invariant:
+- A list's deferred `PreludeUpload` retains its `Arc<Staging>` while the prelude command list references the staging resource.
+- `HostList::reset()` documents and enforces the lifecycle boundary: it is called only after the list's last submission has finished, and the ordinary submission path waits for the D3D12 fence before completion. In the late/relayed path, lists remain held until their flight is settled. Therefore a list-held staging allocation cannot return to the map's reusable state while its GPU copy may still read it.
+- The map lock serializes the exclusivity check and map replacement. Concurrent list acquisition cannot both observe the same map-only allocation as exclusive: the first returned `Arc` raises its strong count before the second lookup can pass the check.
+- Reuse state is represented by ownership rather than a second, independently maintained fence token: map-only is reusable; list-held is unavailable; dropping the list's final reference after fence-gated reset makes it eligible again. This is deliberately conservative at whole-allocation granularity, not per-subresource slicing.
+- No `unsafe` blocks were introduced or modified. The pre-existing `unsafe impl Send/Sync for Staging` was not re-audited in this stage; its existing comments and pointer invariants remain an outstanding unsafe-audit item.
+
+Rejected design:
+- Do not use `host::moment()`, elapsed frames, a fixed delay, or a staging-buffer lifetime extension alone as proof of GPU completion. `moment()` is an idle/age marker, not a GPU fence.
+- A separate staging fence counter was not added: the already-existing list ownership is tied directly to the actual list-reset fence boundary and prevents reuse even before a submission number is assigned. Adding a second counter without making it the allocator's ownership authority would create two sources of truth.
+
+Structural impact:
+- Prevents cross-list CPU refresh from rewriting an allocation while an earlier list can still execute a GPU read from it.
+- Under overlapping submissions, allocates one staging version per concurrently retained owner; old versions are released naturally at list reset. This may temporarily increase staging bytes in proportion to genuinely overlapping list lifetimes, so Stage 4/5 must account for those bytes and enforce admission rather than reuse in-flight storage.
+- Does not change `VICTORY_TEXTURE_BUDGET_MB=768` or `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`.
+- No FPS, RAM, GTT, or device-loss improvement is claimed without runtime measurements.
+
+Verification:
+- Source-path review completed for `texture::staging()`, `PreludeUpload::record()`, `HostList::reset()`, the normal fence-waiting submission path, and the late-flight settlement path.
+- Unit test added but **not executed**.
+- `cargo check --workspace --all-targets`: **not run**; the connected GitHub interface has no Cargo execution environment.
+- `cargo test --workspace`: **not run** for the same reason.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **not run** for the same reason.
+- No local worktree or CI run was available to validate this commit. Do not treat this stage as compiler-verified.
+
+Rust unsafe audit progress: **16 / 260 files inspected; 244 remain unaudited**. No additional Rust file is counted as audited by this stage.
+
+Commit:
+- Source fix and test: `116383a2c8b2b663d01f75619282d10de270f2cd`.
+
+New follow-up:
+- Stage 1B — Add a real multi-command-list regression test that holds the first GPU submission behind a controllable D3D12 fence, proves the second list receives a different staging allocation, then proves the first allocation becomes reusable only after completion/reset. The current unit test verifies the ownership gate deterministically but does not itself execute two D3D12 command lists.
+- Stage 1C — Add staging-version bytes to residency/admission telemetry so the correctness-driven overlap allocation cannot silently exceed the existing memory caps.
