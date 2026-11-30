@@ -86,7 +86,11 @@ struct JobBudget {
 
 impl JobBudget {
     fn reserve(bytes: u64) -> Option<Self> {
-        try_reserve_bytes(&JOB_BYTES, bytes, job_bytes_limit()).then_some(Self { bytes })
+        if try_reserve_bytes(&JOB_BYTES, bytes, job_bytes_limit()) {
+            Some(Self { bytes })
+        } else {
+            None
+        }
     }
 }
 
