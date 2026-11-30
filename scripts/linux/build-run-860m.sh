@@ -28,7 +28,7 @@ echo "Repository: $REPO_DIR"
 echo "Title:      $TITLE_EXE"
 echo "Proton:     $PROTON_DIR"
 echo "Prefix:     $WINEPREFIX"
-"$REPO_DIR/scripts/linux/build-xwin.sh" --diag --deploy-dir "$VICTORY_DIR"
+bash "$REPO_DIR/scripts/linux/build-xwin.sh" --diag --deploy-dir "$VICTORY_DIR"
 
 export TITLE_EXE VICTORY_DIR PROTON_DIR WINEPREFIX
 export VICTORY_SETTINGS_FILE="$REPO_DIR/scripts/linux/settings-860m.sh"
@@ -46,7 +46,7 @@ echo "Gamescope disabled for this stability test."
 echo "Press Ctrl+C to stop the game."
 
 set +e
-"$REPO_DIR/scripts/linux/run.sh" "$@" 2>&1 | tee "$LOG_FILE"
+bash "$REPO_DIR/scripts/linux/run.sh" "$@" 2>&1 | tee "$LOG_FILE"
 status=${PIPESTATUS[0]}
 set -e
 
