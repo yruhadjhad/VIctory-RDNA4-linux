@@ -1992,8 +1992,9 @@ fn card_has_room_with_pending(
             .saturating_add(target_room)
             .saturating_add(pending_local_bytes);
         let local_has_room = accounted < budget / 100 * ceiling;
-        // On unified-memory APUs, DXGI also reports a separate non-local
-        // budget. Pending host and tile allocations must fit the shared segment.
+        // DXGI shared usage already includes the full committed tile heaps,
+        // including their free ranges. Only uncommitted host reservations are
+        // added here; tile pending bytes are accounted through the local pool.
         let shared_has_room = shared_budget == 0
             || shared_used.saturating_add(pending_shared_bytes) < shared_budget / 100 * ceiling;
         local_has_room && shared_has_room
@@ -2024,13 +2025,6 @@ mod pending_admission_tests {
         assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 149, 149, 80), Some(true));
         assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 150, 150, 80), Some(false));
     }
-    #[test]
-    fn pending_tile_bytes_consume_shared_headroom_without_double_counting_local_pool() {
-        let memory = Some([1000, 100, 1000, 700]);
-        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 0, 99, 80), Some(true));
-        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 0, 100, 80), Some(false));
-    }
-
 }
 
 #[cfg(windows)]
@@ -2067,7 +2061,7 @@ fn texture_room_with_pending(
     let pool_room = crate::pool::texture_room().saturating_add(
         crate::tiles::pool_room_for_pending(pending_tile_bytes),
     );
-    let pending_shared = pending_filled_bytes.saturating_add(pending_tile_bytes);
+    let pending_shared = pending_filled_bytes;
     if let Some(limit) = texture_budget_bytes() {
         if filled >= limit {
             return false;
