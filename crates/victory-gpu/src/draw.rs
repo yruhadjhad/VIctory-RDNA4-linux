@@ -653,6 +653,152 @@ impl Drop for State {
     }
 }
 
+struct FrameUploadBudget {
+    frame: u64,
+    spent: AtomicU64,
+}
+
+impl FrameUploadBudget {
+    fn reserve(
+        self: &std::sync::Arc<Self>,
+        limit: u64,
+        bytes: u64,
+    ) -> Option<FrameUploadReservation> {
+        let mut spent = self.spent.load(Ordering::Acquire);
+        loop {
+            let next = spent.checked_add(bytes)?;
+            if next > limit {
+                return None;
+            }
+            match self.spent.compare_exchange_weak(
+                spent,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FrameUploadReservation {
+                        budget: self.clone(),
+                        bytes,
+                        committed: false,
+                    });
+                }
+                Err(actual) => spent = actual,
+            }
+        }
+    }
+}
+
+struct FrameUploadReservation {
+    budget: std::sync::Arc<FrameUploadBudget>,
+    bytes: u64,
+    committed: bool,
+}
+
+impl FrameUploadReservation {
+    /// Keep the actual uploaded bytes and return any conservative overestimate.
+    /// Returns true if the actual upload exceeded its preflight reservation.
+    fn commit(mut self, actual: u64) -> bool {
+        let exceeded = actual > self.bytes;
+        if actual < self.bytes {
+            self.budget
+                .spent
+                .fetch_sub(self.bytes - actual, Ordering::AcqRel);
+        } else if exceeded {
+            // The upload has already been recorded; account for the full work
+            // even if a future estimate needs to be made more conservative.
+            self.budget
+                .spent
+                .fetch_add(actual - self.bytes, Ordering::AcqRel);
+        }
+        self.committed = true;
+        exceeded
+    }
+}
+
+impl Drop for FrameUploadReservation {
+    fn drop(&mut self) {
+        if !self.committed && self.bytes != 0 {
+            self.budget.spent.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+static FRAME_UPLOAD_BUDGET: std::sync::Mutex<Option<std::sync::Arc<FrameUploadBudget>>> =
+    std::sync::Mutex::new(None);
+
+/// Get the shared counter for this frame. Older recording threads cannot
+/// roll the global frame backwards; their reservations stay attached to the
+/// old Arc and can only roll back that old counter.
+fn frame_upload_budget(frame: u64) -> Option<std::sync::Arc<FrameUploadBudget>> {
+    let mut current = FRAME_UPLOAD_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match current.as_ref() {
+        Some(budget) if budget.frame > frame => None,
+        Some(budget) if budget.frame == frame => Some(budget.clone()),
+        _ => {
+            let budget = std::sync::Arc::new(FrameUploadBudget {
+                frame,
+                spent: AtomicU64::new(0),
+            });
+            *current = Some(budget.clone());
+            Some(budget)
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_upload_budget_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_reservations_never_exceed_the_frame_limit() {
+        let budget = Arc::new(FrameUploadBudget {
+            frame: 1,
+            spent: AtomicU64::new(0),
+        });
+        let held = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..128 {
+                let budget = budget.clone();
+                let held = &held;
+                scope.spawn(move || {
+                    if let Some(reservation) = budget.reserve(64, 1) {
+                        held.lock().unwrap().push(reservation);
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.spent.load(Ordering::Acquire), 64);
+        assert_eq!(held.lock().unwrap().len(), 64);
+        drop(held);
+        assert_eq!(budget.spent.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rollback_commit_and_frame_replacement_are_isolated() {
+        let old = Arc::new(FrameUploadBudget {
+            frame: 7,
+            spent: AtomicU64::new(0),
+        });
+        let reservation = old.reserve(100, 80).unwrap();
+        assert!(old.reserve(100, 21).is_none());
+        assert!(!reservation.commit(40));
+        assert_eq!(old.spent.load(Ordering::Acquire), 40);
+
+        let pending = old.reserve(100, 30).unwrap();
+        let new = Arc::new(FrameUploadBudget {
+            frame: 8,
+            spent: AtomicU64::new(0),
+        });
+        drop(pending);
+        assert_eq!(old.spent.load(Ordering::Acquire), 40);
+        assert_eq!(new.spent.load(Ordering::Acquire), 0);
+    }
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
@@ -2557,12 +2703,10 @@ impl State {
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
+        let Some(frame_budget) = frame_upload_budget(frame) else {
+            return;
+        };
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -2670,7 +2814,10 @@ impl State {
         // (Not `most`: that is the longest wait between looks, used below.)
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
             Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
+                (
+                    std::time::Duration::from_millis(ms),
+                    frame_budget.spent.load(Ordering::Acquire).saturating_add(bytes),
+                )
             }
             None => (span, per_frame),
         };
@@ -2692,7 +2839,7 @@ impl State {
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            if began.elapsed() > span {
                 served = false;
                 break;
             }
@@ -2959,6 +3106,22 @@ impl State {
                 }
                 continue;
             }
+            // Reserve the conservative byte span before staging or recording
+            // any copy work. The final Staging.read count reconciles this bound.
+            let upload_reservation = if tabled {
+                None
+            } else {
+                let Some((_, span_bytes)) = crate::texture::title_span(resource, first) else {
+                    served = false;
+                    break;
+                };
+                let estimate = there.map_or(span_bytes, |mapped| mapped.min(span_bytes));
+                let Some(reservation) = frame_budget.reserve(bytes_at_most, estimate) else {
+                    served = false;
+                    break;
+                };
+                Some(reservation)
+            };
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
@@ -3066,7 +3229,15 @@ impl State {
                 None
             };
             crate::texture::unstage(resource);
-            SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if let Some(reservation) = upload_reservation
+                && reservation.commit(bytes)
+            {
+                tracing::warn!(
+                    slot = index,
+                    actual_bytes = bytes,
+                    "texture upload exceeded its preflight frame-budget reservation"
+                );
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
