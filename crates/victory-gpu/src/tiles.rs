@@ -1371,8 +1371,9 @@ void look() {
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
         let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
-        give_back(singles[0].1, &singles[0].2);
-        give_back(singles[2].1, &singles[2].2);
+        // Dropping an uncommitted allocation returns its runs through RAII.
+        drop(singles.remove(0));
+        drop(singles.remove(1));
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
         let layout = rig.footprints(&desc);
         let (texture, tiled) = rig.reserved(&desc);
@@ -1385,7 +1386,7 @@ void look() {
         let upload = rig.filled(&layout, |_| 0x77);
         let read = rig.round_trip(&texture, &layout, Some(&upload));
         assert!(all(&read[1], 0x77), "level 1 reads {:?}", read[1]);
-        give_back(singles[1].1, &singles[1].2);
+        drop(singles.remove(0));
     }
 
     /// (v) A view made by [`show_from`] of a texture whose level 0 has no
