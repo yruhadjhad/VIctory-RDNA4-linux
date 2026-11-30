@@ -1432,6 +1432,23 @@ impl Drop for HostList {
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
 
+/// The idle prelude-pool ceiling. Smaller shared-memory systems can release
+/// idle command allocators sooner; active preludes are never capped.
+/// Values above the built-in ceiling are clamped to keep the high-end policy.
+fn prelude_keep_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(PRELUDES_KEPT)
+        .min(PRELUDES_KEPT)
+}
+
+fn preludes_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        prelude_keep_limit(std::env::var("VICTORY_PRELUDES_KEPT").ok().as_deref())
+    })
+}
+
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
@@ -6710,7 +6727,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
@@ -11739,3 +11756,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+
+#[cfg(test)]
+mod prelude_pool_limit_tests {
+    use super::*;
+
+    #[test]
+    fn prelude_pool_limit_is_bounded_and_configurable() {
+        assert_eq!(prelude_keep_limit(None), 256);
+        assert_eq!(prelude_keep_limit(Some("32")), 32);
+        assert_eq!(prelude_keep_limit(Some("0")), 0);
+        assert_eq!(prelude_keep_limit(Some("9999")), 256);
+        assert_eq!(prelude_keep_limit(Some("invalid")), 256);
+    }
+}
