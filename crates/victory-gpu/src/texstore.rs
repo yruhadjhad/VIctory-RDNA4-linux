@@ -482,6 +482,8 @@ mod tests {
         assert!(kept.get(2).is_none());
         assert!(kept.get(1).is_some() && kept.get(3).is_some() && kept.get(4).is_some());
         assert_eq!((kept.bytes, kept.evicted), (300, 1));
+        assert_eq!(kept.lru.len(), kept.map.len());
+        assert_eq!(kept.lru.first().map(|(_, blob)| *blob), Some(3));
         // Too large alone: not kept, and nothing else is let go for it.
         kept.insert(5, &blob(400), 300);
         assert!(kept.get(5).is_none());
@@ -489,8 +491,9 @@ mod tests {
         // Memory got short: trimming lets go down to the new limit.
         kept.trim(150);
         assert_eq!((kept.bytes, kept.map.len()), (100, 1));
+        assert_eq!(kept.lru.len(), kept.map.len());
         kept.trim(0);
-        assert_eq!((kept.bytes, kept.map.len()), (0, 0));
+        assert_eq!((kept.bytes, kept.map.len(), kept.lru.len()), (0, 0, 0));
     }
 
     #[test]
