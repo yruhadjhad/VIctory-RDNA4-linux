@@ -557,6 +557,11 @@ pub(crate) fn host_written(resource: This) {
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
+            HOST_WRITTEN_BY_RESOURCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(resource as usize, at as u64);
             HOST_WRITTEN_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -570,6 +575,20 @@ pub(crate) fn host_written(resource: This) {
 /// format).
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+/// Reverse index for O(log n) removal from HOST_WRITTEN_AT on resource release.
+static HOST_WRITTEN_BY_RESOURCE: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+fn remove_host_written_at(
+    by_resource: &mut HashMap<usize, u64>,
+    by_address: &mut std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
+    resource: usize,
+) {
+    if let Some(address) = by_resource.remove(&resource)
+        && by_address.get(&address).is_some_and(|entry| entry.5 == resource)
+    {
+        by_address.remove(&address);
+    }
+}
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -628,9 +647,15 @@ pub(crate) fn forget(resource: usize) {
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
-    // Its memory may be given to other textures now (run 177: most of the
-    // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // Its memory may be given to other textures now. Use the reverse index
+    // rather than scanning every host-written texture on each resource drop.
+    {
+        let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(by_resource) = by_resource.as_mut() {
+            remove_host_written_at(by_resource, &mut by_address, resource);
+        }
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
