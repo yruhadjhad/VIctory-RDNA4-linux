@@ -1879,25 +1879,61 @@ fn sweep_for_texture_budget(
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+pub(crate) /// Whether the card has room after accounting for reusable texture-pool
+/// blocks and memory the title's render targets and buffer mirrors may need.
+/// The explicit texture-copy cap is an additional limit, not a replacement
+/// for the adapter budget check.
+#[cfg(any(windows, test))]
+fn card_has_room(
+    memory: Option<[u64; 4]>,
+    pool_room: u64,
+    buffer_room: u64,
+    target_room: u64,
+    percent: u64,
+) -> Option<bool> {
+    memory.map(|[budget, used, ..]| {
+        let accounted = used
+            .saturating_sub(pool_room)
+            .saturating_add(buffer_room)
+            .saturating_add(target_room);
+        accounted < budget / 100 * percent.clamp(50, 97)
+    })
+}
+
+fn room(memory: Option<[u64; 4]>) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let filled = filled_texture_bytes();
     if let Some(limit) = texture_budget_bytes() {
-        return filled < limit;
+        if filled >= limit {
+            return false;
+        }
+        // Keep the explicit cap as a fallback when DXGI cannot report a
+        // budget, but when it can, enforce both limits together.
+        return match memory {
+            Some(_) => card_has_room(
+                memory,
+                crate::pool::texture_room(),
+                crate::shadow::card_room_kept(),
+                targets_room_kept(),
+                room_percent(),
+            )
+            .unwrap_or(false),
+            None => true,
+        };
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
     }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
-        }
+        Some(_) => card_has_room(
+            memory,
+            crate::pool::texture_room(),
+            crate::shadow::card_room_kept(),
+            targets_room_kept(),
+            room_percent(),
+        )
+        .unwrap_or(false),
         None => filled < WITHOUT_BUDGET,
     }
 }
@@ -4909,6 +4945,32 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn card_room_accounts_for_pool_reuse_and_future_allocations() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let memory = Some([4 * GIB, 2 * GIB, 0, 0]);
+
+        // 2 GiB in use + 256 MiB of buffer mirrors + 1 GiB of targets
+        // fits below the 90% local-memory ceiling.
+        assert_eq!(
+            card_has_room(memory, 0, 256 * MIB, GIB, 90),
+            Some(true)
+        );
+        // A larger future-target reserve must stop further texture copies.
+        assert_eq!(
+            card_has_room(memory, 0, 256 * MIB, 2 * GIB, 90),
+            Some(false)
+        );
+        // Reusable pool memory is credited rather than counted twice.
+        assert_eq!(
+            card_has_room(memory, 512 * MIB, 256 * MIB, GIB, 90),
+            Some(true)
+        );
+        // Missing telemetry is handled by the caller's explicit-cap fallback.
+        assert_eq!(card_has_room(None, 0, 0, 0, 90), None);
     }
 
     #[test]
