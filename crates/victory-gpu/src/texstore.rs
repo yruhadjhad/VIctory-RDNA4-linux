@@ -96,6 +96,8 @@ fn live_limit() -> u64 {
 #[derive(Default)]
 struct Kept {
     map: HashMap<u128, (Arc<Vec<u8>>, u64)>,
+    /// Ordered LRU index: avoids scanning the full cache for every eviction.
+    lru: std::collections::BTreeSet<(u64, u128)>,
     bytes: u64,
     tick: u64,
     /// Blobs let go to stay within the limit, since the start.
@@ -114,7 +116,9 @@ impl Kept {
         self.tick += 1;
         let tick = self.tick;
         self.map.get_mut(&blob).map(|(bytes, used)| {
+            self.lru.remove(&(*used, blob));
             *used = tick;
+            self.lru.insert((tick, blob));
             bytes.clone()
         })
     }
@@ -143,8 +147,10 @@ impl Kept {
 
     /// Lets the least recently used go; its size, or `None` if none is kept.
     fn evict_oldest(&mut self, gone: &mut Gone) -> Option<u64> {
-        let (&blob, _) = self.map.iter().min_by_key(|(_, (_, used))| *used)?;
-        let (bytes, _) = self.map.remove(&blob)?;
+        let &(used, blob) = self.lru.first()?;
+        self.lru.pop_first();
+        let (bytes, stored_used) = self.map.remove(&blob)?;
+        debug_assert_eq!(stored_used, used, "LRU index and cache map diverged");
         let len = bytes.len() as u64;
         self.bytes -= len;
         self.evicted += 1;
@@ -171,6 +177,7 @@ impl Kept {
             self.tick += 1;
             self.bytes += len;
             self.map.insert(blob, (bytes.clone(), self.tick));
+            self.lru.insert((self.tick, blob));
         }
         gone
     }
