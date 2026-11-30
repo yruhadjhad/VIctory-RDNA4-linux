@@ -2058,10 +2058,16 @@ fn texture_room_with_pending(
     let filled = filled_texture_bytes()
         .saturating_add(pending_filled_bytes)
         .saturating_add(pending_tile_bytes);
+    let tile_free_before = crate::tiles::pool_room_for_pending(0);
+    let tile_pending_overflow = pending_tile_bytes.saturating_sub(tile_free_before);
     let pool_room = crate::pool::texture_room().saturating_add(
         crate::tiles::pool_room_for_pending(pending_tile_bytes),
     );
-    let pending_shared = pending_filled_bytes;
+    // Pending tiles within an existing heap are reflected by the reduced
+    // pool-room term. Bytes beyond current free capacity are waiting on heap
+    // growth and must be counted separately until that capacity is published.
+    let pending_local = pending_filled_bytes.saturating_add(tile_pending_overflow);
+    let pending_shared = pending_filled_bytes.saturating_add(tile_pending_overflow);
     if let Some(limit) = texture_budget_bytes() {
         if filled >= limit {
             return false;
@@ -2072,7 +2078,7 @@ fn texture_room_with_pending(
                 pool_room,
                 crate::shadow::card_room_kept(),
                 targets_room_kept(),
-                pending_filled_bytes,
+                pending_local,
                 pending_shared,
                 room_percent(),
             )
