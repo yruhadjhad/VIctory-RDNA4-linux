@@ -2059,7 +2059,7 @@ fn texture_room_with_pending(
         .saturating_add(pending_filled_bytes)
         .saturating_add(pending_tile_bytes);
     let tile_free_before = crate::tiles::pool_room_for_pending(0);
-    let tile_pending_overflow = pending_tile_bytes.saturating_sub(tile_free_before);
+    let tile_pending_overflow = crate::tiles::pending_overflow(tile_free_before, pending_tile_bytes);
     let pool_room = crate::pool::texture_room().saturating_add(
         crate::tiles::pool_room_for_pending(pending_tile_bytes),
     );
