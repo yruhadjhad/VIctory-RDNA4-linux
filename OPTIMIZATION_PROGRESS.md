@@ -217,3 +217,71 @@ These are appended to the roadmap; they do not replace the original 18 stages.
 - Stages 8–18: pending.
 - Generated Stages 19–31: queued from source findings above.
 
+
+
+## Stage 2 — Unsafe soundness audit (partial)
+
+Status: **high-risk GPU/FFI paths inspected; repository-wide audit remains in progress.**
+
+The user explicitly directed that local-machine verification should not block source work. Accordingly, this campaign continues with repository inspection, static reasoning, defensive tests, and commits. Cargo execution and hardware measurements are not prerequisites for continuing, but they remain unclaimed.
+
+### Initial unsafe occurrence inventory
+
+The following counts are source lines containing the token `unsafe`, not counts of distinct unsafe blocks. They include comments and unsafe function declarations and must not be presented as a final block count.
+
+| File | Lines containing unsafe |
+|---|---:|
+| `crates/victory-gpu/src/host.rs` | 173 |
+| `crates/victory-gpu/src/watch.rs` | 148 |
+| `crates/victory-gpu/src/indirect.rs` | 136 |
+| `crates/victory-gpu/src/resource.rs` | 91 |
+| `crates/victory-gpu/src/shadow.rs` | 61 |
+| `crates/victory-gpu/src/texture.rs` | 56 |
+| `crates/victory-gpu/src/draw.rs` | 46 |
+| `crates/victory-gpu/src/descriptor.rs` | 36 |
+| `crates/victory-gpu/src/pool.rs` | 23 |
+| `crates/victory-gpu/src/memory.rs` | 20 |
+| `crates/victory-gpu/src/texture/ahead.rs` | 16 |
+
+This is a targeted first pass, not the full 260-file inventory.
+
+### Invariants inspected
+
+- `host.rs`: `Host` Send/Sync rests on free-threaded D3D12 interfaces; its event handle is serialized by `submitted`. `Retired` contains reference-counted D3D12 objects and is moved between retirement shards, not accessed through raw pointers.
+- `texture.rs`: `Staging` contains a mapped upload pointer and title-memory pointer. Its current Send/Sync comments rely on serialized staging refresh through `last`, unique ownership of each staging piece, and title memory being read-only to this code. This invariant needs call-site verification across all submission paths; it is not yet certified repository-wide.
+- `texture.rs`: `Through` holds a D3D12 buffer and immutable copy footprints; Send/Sync relies on it being recorded as a copy source/destination and retained by the relevant owners.
+- `memory.rs`: `Memory` owns the mappings and is only accessed behind the static mutex. Directory and fault pointers are derived from those mappings; page indices are expected to be validated before `entry()`.
+- `pool.rs`: `Upload`'s mapped pointer is protected by the staging pool mutex for allocation and by unique returned pieces for writes. The custom `Reclaim` COM object uses a static function table and an atomic reference count; its final release reconstructs the Box created by `Box::into_raw`.
+- `watch.rs`: `Bits` publishes lazily allocated boxed atomic-word arrays through Acquire/AcqRel atomics and intentionally never frees them. Losing CAS allocations are reconstructed and dropped; published pointers remain valid for process lifetime.
+- `shadow.rs`: `copy_wide` requires disjoint valid source/destination ranges for the full length and partitions them into disjoint scoped-thread chunks. AVX2 paths use unaligned loads and require equal, whole-dword slices plus runtime AVX2 detection.
+- `descriptor.rs`: raw heap pointers in `SHADER_HEAPS` are dereferenced while holding the read lock; heap destruction must take the corresponding write lock before freeing. This is the lifetime invariant for the pointer registry.
+- `draw.rs`: the local `Shared<'a>` Sync wrapper only exposes immutable `Heap::handle` reads while the referenced heap remains alive through the parallel look pass.
+- `victory-hle/src/modules/dstorage.rs`: COM instance pointers are created from Box allocations and reclaimed on the final reference. File paths are caller-provided NUL-terminated UTF-16 pointers per the Win32 ABI; output helpers must reject null output pointers.
+
+### Stage 2 defensive fix
+
+File:
+- `crates/victory-gpu/src/resource.rs`
+- `allocation_info()`
+- `allocation_info2()`
+
+Fix:
+- Reject null output pointers without dereferencing them.
+- Avoid constructing zero-length slices from arbitrary non-null dangling description pointers.
+- Return the documented unknown-size sentinel for a null description pointer with a nonzero count.
+- Added a unit test for null outputs, zero-length dangling inputs, and null descriptions.
+
+Commits:
+- Implementation: `1d3c87b91049bc310cd27040f5b462bf2532507b`
+- Tests: `91424feb0a59ed27bd337391f51a462e56d4264a`
+- Test borrow correction: `c0807e3d2672b32106730a113f20985c98880062`
+
+No new unsafe code was introduced. The new unsafe writes are narrowly scoped after explicit null checks and have adjacent safety comments. Tests were added but not executed, per the user's instruction to continue without waiting for local-machine checks.
+
+### Remaining Stage 2 work
+
+- Enumerate and inspect unsafe blocks in all remaining Rust files, including HLE COM vtables, loader hooks, shader translation, indirect command recording, descriptor host methods, and all host submodules.
+- Verify every `unsafe impl Send/Sync` against all fields and all call sites, not only the type's immediate methods.
+- Verify all raw-pointer output arrays, zero-length slices, pointer arithmetic, COM reference counts, mapped upload pointers, and GPU resource retention through fence completion.
+- Do not add new unsafe fast paths until this audit and a measured hot-path justification exist.
+
