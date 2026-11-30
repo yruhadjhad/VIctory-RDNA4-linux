@@ -736,13 +736,15 @@ static UPLOAD_BUDGET_OVERRUN_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Per-frame admission telemetry, called from the host's periodic line.
 pub(crate) fn upload_budget_line() {
-    let current = FRAME_UPLOAD_BUDGET
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (frame, spent) = current
-        .as_ref()
-        .map(|budget| (budget.frame, budget.spent.load(Ordering::Acquire)))
-        .unwrap_or((0, 0));
+    let (frame, spent) = {
+        let current = FRAME_UPLOAD_BUDGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        current
+            .as_ref()
+            .map(|budget| (budget.frame, budget.spent.load(Ordering::Acquire)))
+            .unwrap_or((0, 0))
+    };
     let rejected = UPLOAD_BUDGET_REJECTED.swap(0, Ordering::Relaxed);
     let overrun = UPLOAD_BUDGET_OVERRUN_BYTES.swap(0, Ordering::Relaxed);
     if spent > 0 || rejected > 0 || overrun > 0 {
