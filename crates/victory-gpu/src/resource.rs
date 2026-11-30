@@ -2976,7 +2976,13 @@ fn host_texture_as(
     if fills(desc) && reservation.is_none() {
         // SAFETY: d is the normalized single-resource description used by
         // the following pool, committed, or reserved creation path.
-        let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        // SAFETY: ResourceDesc is repr(C), has the asserted D3D12 layout and
+        // size above, and resource creation below uses this same representation.
+        // Materialize the typed descriptor required by the windows 0.62 API.
+        let native_desc: D3D12_RESOURCE_DESC = unsafe {
+            std::ptr::read((&d as *const ResourceDesc).cast())
+        };
+        let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[native_desc]) };
         if allocation.SizeInBytes == u64::MAX || allocation.SizeInBytes == 0 {
             *deferred = true;
             return None;
