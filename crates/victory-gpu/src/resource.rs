@@ -2016,9 +2016,9 @@ mod pending_admission_tests {
 
     #[test]
     fn pending_texture_bytes_are_in_addition_to_pool_and_target_accounting() {
-        let memory = Some([1000, 850, 0, 0]);
-        assert_eq!(card_has_room_with_pending(memory, 100, 50, 0, 99, 80), Some(true));
-        assert_eq!(card_has_room_with_pending(memory, 100, 50, 0, 100, 80), Some(false));
+        let memory = Some([1000, 750, 0, 0]);
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 149, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 150, 80), Some(false));
     }
 }
 
