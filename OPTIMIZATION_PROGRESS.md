@@ -1005,3 +1005,56 @@ The staging source audit confirmed `Staging.read` is the full selected mip span 
 Rejected during Stage 2: post-upload-only CAS; counting only mapped bytes for a staging buffer that still reads the full mip span; resetting a shared counter while older RAII guards can still roll back; setting `host.refused` on temporary admission denial; publishing a host texture before its reservation is reconciled.
 
 Next: Stage 3 fence-safe staging, residency/eviction and copy-path audit. Revisit the staging-version fence proof and all tiled-backing admission paths before changing reuse or retirement behavior.
+
+
+## Stage 3A — Fence completion and staging lifetime audit (2026-11-30)
+
+Status: **fence failure handling hardened; staging reuse policy audited and preserved.**
+
+### Existing staging invariant confirmed
+
+- `crates/victory-gpu/src/texture.rs`
+  - `staging_is_exclusive()` requires both `Arc::strong_count(staging) == 1` (the global staging table is the sole owner) and `completed_submission >= last_submission`.
+  - `staging()` holds the global `STAGING` map mutex while checking the serial, mip coverage, ownership count, and completed-submission watermark. A non-exclusive old version is replaced in the map but remains alive through outstanding list references.
+  - `PreludeUpload::record()` publishes the logical submission token with `last_submission.fetch_max(..., Release)` before recording `CopyTextureRegion`. The list's deferred upload retains the staging Arc through its submission.
+  - `HostList::reset()` clears deferred uploads only after the list's last submission has finished. The staging pool's `StagingPiece` is returned only when the final Arc drops; the pool's additional resting delay is extra retention, not the fence proof.
+- `crates/victory-gpu/src/host.rs`
+  - `submissions().1` is the contiguous logical finished-submission watermark consumed by staging reuse and retirement.
+  - Normal submission, non-relay settle, and relay landing are the three paths that can advance `FINISHED`.
+  - `retired_ready()` and `bury()` require both fence completion (plus optional submission lag) and the configured N+2 frame grace. This policy was preserved.
+- `crates/victory-gpu/src/texture/ahead.rs`
+  - The target already avoids Protonida's failed-copy completion bug. `Worker::work()` calls `finish(jobs)` only on `copy()` success. On error it sets `FAILED`, notifies waiters, and retains the worker plus the jobs' `ON_THEIR_WAY` ownership in `FAILED_WORKERS`. No change was needed; preserve this failure quarantine.
+- `crates/victory-gpu/src/pool.rs`
+  - Staging pieces return to the pool only after their owning `Staging` Arc is destroyed. The pool's time-based resting queue is therefore an additional reuse delay, not the primary GPU synchronization mechanism. Texture heap blocks also use started/finished submission watermarks and aliasing barriers on first use. No pool reuse policy was weakened.
+
+### Concrete defect found and fixed
+
+The audit found that three host-fence paths could advance `FINISHED` without proof of completion:
+1. Normal `Host::submit`: a failed queue `Signal` / `SetEventOnCompletion` only logged a warning, then the code still stored `FINISHED = this_submission`.
+2. Non-relay `Host::settle`: a failed `SetEventOnCompletion` only logged a warning, then read-back/landing work continued and `FINISHED` could advance.
+3. Relay worker: `GetCompletedValue() == u64::MAX` (D3D12's device-removed sentinel) could be treated as every fence being complete by the numeric comparison in `landable()`.
+
+Changes in `crates/victory-gpu/src/host.rs`:
+- Added `fence_completed(expected, completed)`, which rejects both an incomplete fence and the `u64::MAX` device-removed sentinel.
+- Added `fence_watermark_rejects_incomplete_and_device_removed_values`.
+- Normal submission now treats signal/setup failure, failed event wait, or a fence value below the signalled value as fatal through `fail()`. `FINISHED` cannot advance on those paths.
+- Non-relay settle now requires a successful event setup, successful wait result, and a completed fence value before it processes read-backs or stores `FINISHED`.
+- Relay worker rejects the device-removed sentinel before calling `landable()`; it also fails rather than retrying indefinitely or landing work if event setup/wait fails, and verifies the completed value after the wait.
+- No pipeline, resource retirement, DirectStorage, or D3D12 state filtering policy changed.
+
+### Unsafe review
+
+- No new unsafe operation was introduced. Existing queue/fence/event FFI operations were split into smaller unsafe scopes so each call has an adjacent `// SAFETY:` invariant.
+- Ten unsafe scopes were re-scoped across relay wait, non-relay settle, and normal submission. Each is documented: host-owned queue/fence/event, closed lists, signalled fence target, or the relay thread's live event.
+- No raw pointer, ownership transmute, or COM lifetime rule was changed.
+- The existing `PreludeUpload::record()` fence publication ordering was preserved.
+
+### Stage 3A verification
+
+- Target files modified: `crates/victory-gpu/src/host.rs` only.
+- Test added: **1** pure fence-watermark test.
+- Rust unsafe audit remains **16 / 260** files inspected; 244 remain. No new unsafe operation; 10 existing FFI scopes were isolated and locally reviewed.
+- `cargo check`, `cargo test`, `cargo clippy`: **not run**; no Cargo execution environment or successful CI run is available here.
+- No game stability or performance improvement is claimed until a local build/run confirms it.
+
+Next Stage 3B: account for tile-heap free capacity and in-progress tile mappings; audit per-level allocation, residency pressure, and copy-path budgets. The tile pool currently reports allocated tile bytes separately from 64-MiB heap capacity, and that distinction is not yet integrated into the global card-headroom calculation.
