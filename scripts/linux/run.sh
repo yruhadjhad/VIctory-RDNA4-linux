@@ -36,7 +36,13 @@ WINE_BIN="$PROTON_DIR/files/bin/wine"
 [ -f "$VICTORY_DIR/d3dcompiler_47.dll" ] || echo "Warning: no d3dcompiler_47.dll beside victory.exe; indirect draws will be dropped" >&2
 command -v gamescope >/dev/null || { echo "gamescope not found" >&2; exit 1; }
 
-[ "${SETTINGS:-1}" = 1 ] && { set -a; . "$here/settings.sh"; set +a; }
+if [ "${SETTINGS:-1}" = 1 ]; then
+    SETTINGS_FILE="${VICTORY_SETTINGS_FILE:-$here/settings.sh}"
+    [ -f "$SETTINGS_FILE" ] || { echo "Settings file not found: $SETTINGS_FILE" >&2; exit 1; }
+    set -a
+    . "$SETTINGS_FILE"
+    set +a
+fi
 
 export WINEDEBUG="${WINEDEBUG:--all}"
 # Native D3D12 (vkd3d-proton) and Microsoft's compiler: Wine's builtin d3dcompiler refuses VIctory's helper
