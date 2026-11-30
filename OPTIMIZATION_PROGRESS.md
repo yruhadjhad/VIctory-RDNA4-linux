@@ -1393,3 +1393,27 @@ Commits on `laptop-860m-30fps-memory` (sequential commits):
 - `80d50681b984c9245154defe0742a472902d5654` — unused import.
 
 Verification: the supplied compiler output is the pre-fix evidence. These commits have **not** been compiled or tested by the GitHub interface. Await a fresh Windows-target `cargo check` / test build before declaring these blockers resolved. No runtime or performance claim is made.
+
+
+## Windows API compatibility follow-up — second compiler report (2026-11-30)
+
+Status: **source changes pushed; compile verification pending.**
+
+The next Windows-target compiler report exposed API type mismatches against the workspace's `windows = 0.62.2` dependency and stale tile allocator tests. Changes made:
+
+- `host.rs`: compare `WaitForSingleObject` results through the `WAIT_EVENT` newtype's numeric field and format that numeric value at all three fence waits.
+- `host/send.rs`: pass a typed `ManuallyDrop<Option<ID3D12RootSignature>>` in the pipeline-state descriptor. The temporary cloned COM reference is explicitly released immediately after the synchronous creation call, including the error-result path.
+- `resource.rs`: materialize the custom `repr(C)` resource description as a typed `D3D12_RESOURCE_DESC` for the windows 0.62 slice-based `GetResourceAllocationInfo` API. The existing layout/size assertions and resource-creation representation are the basis for this conversion.
+- `texture.rs`: replace raw resource pointers in texture-copy locations with a small RAII wrapper. It stores a cloned COM interface in the generated `ManuallyDrop` union field, borrows the location for `CopyTextureRegion`, and releases the temporary reference on drop.
+- `tiles.rs`: update the allocator test to release uncommitted `TileAllocation` values by dropping them, exercising the allocator's existing RAII rollback rather than treating the allocation as an obsolete tuple.
+
+Relevant sequential commits:
+- `7cd2ac6556e18d31cea939c57845d87b1a989dd6` — WAIT_EVENT comparisons.
+- `97139846b309adc4f87875a4488fdde039153f6d` — pipeline descriptor COM ownership.
+- `2251b02cdf23a190010a4f479b9673db9340ab12` — typed resource allocation descriptor.
+- `06e4845bdc3959ea3390e4cdbf28cb3562e7587d` — copy-location COM ownership.
+- `8b2bc88b69b2e2e07f6fad28737330f9a1106813` — tile allocation test update.
+- `54de67100d1f201df9559f25ccf517f6588e98c2` and `8abcd1f4639f361f44f43fed9a8332d85ebe776e` — WAIT_EVENT formatting follow-ups.
+- `c17ba8279071da90f3828f2f71d90a55cf2a6de8` — clarify pipeline descriptor lifetime comment.
+
+No Cargo build, test, Clippy run, or game run has been performed by the GitHub interface. These changes are not yet verified to compile. In particular, the COM union wrappers and the descriptor layout conversion require confirmation from the next Windows-target build. No runtime performance claim is made.
