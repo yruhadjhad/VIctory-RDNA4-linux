@@ -1996,6 +1996,32 @@ fn card_has_room_with_pending(
     })
 }
 
+#[cfg(test)]
+mod pending_admission_tests {
+    use super::card_has_room_with_pending;
+
+    #[test]
+    fn pending_texture_bytes_respect_local_budget_headroom() {
+        let memory = Some([1000, 700, 0, 0]);
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 80), Some(false));
+    }
+
+    #[test]
+    fn pending_texture_bytes_respect_shared_budget_headroom() {
+        let memory = Some([1000, 100, 1000, 700]);
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 80), Some(false));
+    }
+
+    #[test]
+    fn pending_texture_bytes_are_in_addition_to_pool_and_target_accounting() {
+        let memory = Some([1000, 850, 0, 0]);
+        assert_eq!(card_has_room_with_pending(memory, 100, 50, 0, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 100, 50, 0, 100, 80), Some(false));
+    }
+}
+
 #[cfg(windows)]
 static RESERVED_FILLED_TEXTURE_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
