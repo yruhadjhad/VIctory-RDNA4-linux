@@ -1335,7 +1335,7 @@ impl TextureQueue {
         if fresh.len() > remaining {
             let newest = remaining.div_ceil(2);
             let oldest = remaining / 2;
-            let (newest_items, _, older_items) = fresh.select_nth_unstable_by(newest, newest_first);
+            let (newest_items, middle, older_items) = fresh.select_nth_unstable_by(newest, newest_first);
             let mut selected = Vec::with_capacity(remaining);
             selected.extend_from_slice(newest_items);
             if oldest > 0 {
@@ -1345,9 +1345,7 @@ impl TextureQueue {
                     selected.push(*pivot);
                     selected.extend_from_slice(oldest_items);
                 } else {
-                    // The first pivot plus every item after it are the
-                    // complete oldest tail when the split is only one item
-                    // larger than the requested selection.
+                    selected.push(*middle);
                     selected.extend_from_slice(older_items);
                 }
             }
