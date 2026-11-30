@@ -2449,3 +2449,26 @@ mod allocation_costs {
         }
     }
 }
+
+
+#[cfg(test)]
+mod host_written_index_tests {
+    use super::*;
+
+    #[test]
+    fn removing_old_resource_preserves_replacement_at_reused_address() {
+        let mut by_resource = HashMap::from([(1usize, 0x1000u64), (2usize, 0x1000u64)]);
+        let mut by_address = std::collections::BTreeMap::from([(
+            0x1000u64,
+            (64, 4, 4, 1, 1, 2usize),
+        )]);
+
+        remove_host_written_at(&mut by_resource, &mut by_address, 1);
+        assert!(!by_resource.contains_key(&1));
+        assert_eq!(by_resource.get(&2), Some(&0x1000));
+        assert_eq!(by_address.get(&0x1000).map(|entry| entry.5), Some(2));
+
+        remove_host_written_at(&mut by_resource, &mut by_address, 2);
+        assert!(by_address.is_empty());
+    }
+}
