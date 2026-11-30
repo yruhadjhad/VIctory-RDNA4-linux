@@ -1370,7 +1370,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let mut singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
         // Dropping an uncommitted allocation returns its runs through RAII.
         drop(singles.remove(0));
         drop(singles.remove(1));
