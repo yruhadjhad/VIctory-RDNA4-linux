@@ -531,7 +531,7 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
     if ctx.Rip as usize == at {
         ctx.Rip += 1;
     }
-    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n <= 3 || n.is_power_of_two() {
         tracing::warn!(
             offset = format_args!("{offset:#x}"),
