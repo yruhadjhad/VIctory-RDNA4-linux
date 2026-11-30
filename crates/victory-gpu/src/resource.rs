@@ -1904,7 +1904,7 @@ pub(crate) fn card_has_room(
     })
 }
 
-fn room(memory: Option<[u64; 4]>) -> bool {
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let filled = filled_texture_bytes();
     if let Some(limit) = texture_budget_bytes() {
