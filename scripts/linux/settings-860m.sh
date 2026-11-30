@@ -12,7 +12,7 @@
 # only copy large title buffers, cap their copies, and leave room for render targets.
 : "${VICTORY_CARD_BUFFERS_MIN_MB:=16}" "${VICTORY_CARD_BUFFERS_MIN_KB:=16384}"
 : "${VICTORY_CARD_BUFFERS_MB:=256}"
-: "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=256}"
+: "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=1536}"
 
 # Cap host-side copies of title-filled textures so they can be swept instead of
 # growing without bound. This does not cap the game's own allocations.
