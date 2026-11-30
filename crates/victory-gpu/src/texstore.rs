@@ -45,6 +45,56 @@ const GIB: u64 = 1 << 30;
 /// several frames instead of one long stall (T-0044).
 const TRIM_STEP: u64 = 64 * MIB;
 const TRIM_WINDOW_MS: u64 = 16;
+/// In-flight texture-store jobs are optional cache work. Account for both the
+/// source texture and its detiled output, with a smaller cap on limited hosts.
+const JOB_BYTES_LIMIT_LIMITED: u64 = 256 * MIB;
+const JOB_BYTES_LIMIT_NORMAL: u64 = 512 * MIB;
+static JOB_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn job_bytes_limit() -> u64 {
+    if crate::residency::limited_host_ram() {
+        JOB_BYTES_LIMIT_LIMITED
+    } else {
+        JOB_BYTES_LIMIT_NORMAL
+    }
+}
+
+fn try_reserve_bytes(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
+    let mut used = counter.load(Relaxed);
+    loop {
+        let Some(next) = used.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            used,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => used = actual,
+        }
+    }
+}
+
+struct JobBudget {
+    bytes: u64,
+}
+
+impl JobBudget {
+    fn reserve(bytes: u64) -> Option<Self> {
+        try_reserve_bytes(&JOB_BYTES, bytes, job_bytes_limit()).then_some(Self { bytes })
+    }
+}
+
+impl Drop for JobBudget {
+    fn drop(&mut self) {
+        JOB_BYTES.fetch_sub(self.bytes, Relaxed);
+    }
+}
 
 /// Bytes of levels kept in memory at most for a host with `total` bytes of
 /// RAM whose smaller of free RAM and free commit is `headroom`: a quarter of
@@ -228,7 +278,7 @@ struct Store {
 
 /// Since the start: entries found at startup, textures kept, keys asked,
 /// found, blobs read from the folder, bytes written.
-pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
@@ -285,7 +335,7 @@ fn store() -> Option<&'static Store> {
                         let Some(store) = store() else {
                             continue;
                         };
-                        let Some((blob, bytes, keys)) = kept(store, job) else {
+                        let Some((blob, bytes, keys, _budget)) = kept(store, job) else {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
@@ -340,14 +390,22 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
+    // The worker holds both the source bytes and a detiled output while it
+    // writes the cache. Reserve both before making the queued source copy.
+    let Some(budget) = JobBudget::reserve((tiled.len() as u64).saturating_mul(2)) else {
+        STATS[6].fetch_add(1, Relaxed);
+        return;
+    };
     let blob = crate::texture::digest(tiled).0;
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
-    let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob };
+    let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob, budget };
     // A full queue drops this cache-only write instead of stalling the render
     // thread or retaining another potentially large copy of title texture data.
-    let _ = store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job);
+    if store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job).is_err() {
+        STATS[6].fetch_add(1, Relaxed);
+    }
 }
 
 /// A texture to keep ([`keep`]).
@@ -357,12 +415,13 @@ struct Job {
     tiled: Vec<u8>,
     parts: Vec<(u64, u32, u32)>,
     blob: u128,
+    budget: JobBudget,
 }
 
 /// [`keep`]'s work, on the store's thread: the levels detiled as the host
 /// lays them out, the keys, memory, and what goes to the folder.
-fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>)> {
-    let Job { shape, layout, tiled, parts, blob } = job;
+fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>, JobBudget)> {
+    let Job { shape, layout, tiled, parts, blob, budget } = job;
     let keys = key_levels(&layout, shape[3]);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
     let end = parts.get(top as usize)?.0 as usize;
@@ -395,7 +454,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
     let gone = store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, &bytes, live_limit());
     drop(gone);
     STATS[1].fetch_add(1, Relaxed);
-    Some((blob, bytes, entries))
+    Some((blob, bytes, entries, budget))
 }
 
 /// The larger levels of a texture of `shape` first viewed from `level`,
@@ -433,7 +492,9 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
 /// The line for the memory lines.
 pub(crate) fn line() -> Option<String> {
     let store = store()?;
-    let [at_start, kept, asked, found, read, written] = [0, 1, 2, 3, 4, 5].map(|i| STATS[i].load(Relaxed));
+    let [at_start, kept, asked, found, read, written, skipped] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| STATS[i].load(Relaxed));
+    let job_bytes = JOB_BYTES.load(Relaxed);
     let (kept_bytes, evicted) = {
         let held = store.kept.lock().unwrap_or_else(|e| e.into_inner());
         (held.bytes, held.evicted)
@@ -441,12 +502,15 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "texture store (VICTORY_TEXTURE_STORE), since the start: {at_start} keys from earlier runs, {kept} textures kept \
          ({} MB written, {} MB held in memory, limit {} MB, {} let go), {asked} first views from a smaller level asked, \
-         {found} found ({read} read from the folder), {} host copies made whole from it",
+         {found} found ({read} read from the folder), {} host copies made whole from it; {skipped} writes skipped by queue/byte admission, \
+         {} MB of source+detile job budget in use ({} MB cap)",
         written >> 20,
         kept_bytes >> 20,
         live_limit() >> 20,
         evicted,
-        PREFILLED.load(Relaxed)
+        PREFILLED.load(Relaxed),
+        job_bytes >> 20,
+        job_bytes_limit() >> 20
     ))
 }
 
@@ -456,6 +520,29 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_store_job_byte_reservations_are_atomic_and_bounded() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let counter = counter.clone();
+                let accepted = accepted.clone();
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        if try_reserve_bytes(&counter, 1, 64) {
+                            accepted.fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Relaxed), 64);
+        assert_eq!(counter.load(Relaxed), 64);
+        assert!(!try_reserve_bytes(&counter, 1, 64));
+        assert!(!try_reserve_bytes(&counter, u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn index_lines_read_back() {
