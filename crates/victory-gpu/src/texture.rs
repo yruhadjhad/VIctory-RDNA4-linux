@@ -2111,14 +2111,8 @@ mod title_memory_tests {
         assert!(!staging_is_exclusive(&second_version, 42, 41));
 
         worker.join().expect("staging lease check thread");
-        drop(first_list_guard(&shared));
         drop(second_list);
         assert!(staging_is_exclusive(&shared, 41, 41));
-    }
-
-    // A named clone makes the simulated list ownership visible in the test.
-    fn first_list_guard<T>(staging: &Arc<T>) -> Arc<T> {
-        Arc::clone(staging)
     }
 
     /// Title memory whose tail is reserved and not committed reads through
