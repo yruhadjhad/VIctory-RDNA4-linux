@@ -219,7 +219,7 @@ mod tests {
         fn version(&self) -> u32 { self.inner.version() }
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             self.inner.runs.fetch_add(1, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
             Ok(input.to_ascii_uppercase())
         }
     }
