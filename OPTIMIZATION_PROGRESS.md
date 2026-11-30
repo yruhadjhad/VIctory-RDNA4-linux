@@ -916,3 +916,92 @@ The unresolved accounting question is the pool path: `pool::texture_room()` desc
 - Rejected: post-upload CAS as a substitute for pre-admission; console footprint treated as exact host commitment; counting pool logical bytes as physical block bytes; a frame counter reset that can race with old reservation rollback.
 
 Next Stage 2 implementation must first expose or derive the pool's exact physical commitment/reservation behavior. Until then, a partial RAII counter would give false confidence and is not being committed.
+
+
+## Stage 2A — Filled-texture allocation reservations implemented (2026-11-30)
+
+Status: **implemented in the target branch; source-level review completed; build/test verification pending.**
+
+### Files and exact functions changed
+
+- `crates/victory-gpu/src/resource.rs`
+  - Added `RESERVED_FILLED_TEXTURE_BYTES` and the RAII `FilledTextureReservation` guard. Drop releases the reservation on every failure/early return.
+  - Added `reserve_filled_texture()`: CAS loop reserves pending bytes against live filled bytes plus all other pending reservations.
+  - Added `filled_texture_room()`: enforces the explicit texture cap, unconditional floor, conservative no-budget fallback, and DXGI local/shared headroom with pending bytes included.
+  - Added `card_has_room_with_pending()`; existing `card_has_room()` retains its old interface and delegates with zero pending bytes.
+  - `room()` now includes pending reservations; `sweep_for_texture_budget()` receives live plus pending filled bytes so it can reclaim idle copies before the cap is crossed.
+  - `hosted()` carries one reservation across the tiled-reserved attempt and ordinary fallback. Admission refusal is deferred, not latched as a permanent host allocation refusal.
+  - `host_texture_as()` queries D3D12 allocation size from the normalized host description and reserves before the pool, reserved-resource, or committed-resource creation path. The host's actual `HostTexture.bytes` must not exceed the reservation. Live `KINDS` accounting is incremented before the RAII reservation is released.
+  - Tiled resources publish zero committed host bytes; their backing remains accounted by `tiles::given_total()` as tiles are assigned. Pool free ranges remain accounted by the existing `pool::texture_room()` subtraction.
+- Added tests in `resource.rs`:
+  - `pending_texture_bytes_respect_local_budget_headroom`
+  - `pending_texture_bytes_respect_shared_budget_headroom`
+  - `pending_texture_bytes_are_in_addition_to_pool_and_target_accounting`
+
+### Safety and correctness notes
+
+- One new unsafe block was added: `host.device.GetResourceAllocationInfo(0, &[d])` in `host_texture_as()`.
+- Its adjacent `// SAFETY:` invariant: `d` is the normalized, single-resource D3D12 description used by the following creation path; `host.device` is the live host device acquired immediately above.
+- No pointer arithmetic, raw ownership, or COM lifetime manipulation was added.
+- The reservation is not released before the live `KINDS` bytes are incremented, avoiding an admission gap.
+- On a reservation failure, `hosted()` returns without setting `r.host.refused`, so a temporary budget shortage does not permanently suppress that texture.
+- A publication check was moved ahead of `HostTexture.filled`, held-level counters, and grown-state consumption. This avoids Drop subtracting KINDS bytes that were never published if the reservation invariant is violated.
+- Pool growth is still managed by the existing 64-MiB pool. The reservation uses the placed resource's allocation size; free block capacity continues to be excluded by `pool::texture_room()`. No pool growth or retention policy was changed.
+
+### Stage 2A commits
+
+- `7ade6540393132ba336ba8e0ed0594a153c279ee` — reservation accounting and pre-allocation admission.
+- `a7c25f3588b0ffc0409580abafbfc77b351fd8e3` — local/shared/pool headroom tests.
+- `4ed704bd9f5152e683f381a55ce00e965bd85e2a` — correct exact-boundary test values.
+- `344b377a321c5abcd7c6300b443d79f6eb39662f` — fix publication ordering so failed validation cannot underflow KINDS.
+- `17da8497ca8e9f5d636667aa38653e2fbb586488` — move held/grown accounting after reservation validation.
+
+## Stage 2B — Atomic per-frame upload reservations implemented (2026-11-30)
+
+Status: **implemented in the target branch; source-level review completed; build/test verification pending.**
+
+### Files and exact functions changed
+
+- `crates/victory-gpu/src/draw.rs`
+  - Added `FrameUploadBudget` with a per-frame `AtomicU64` and CAS-based `reserve()`.
+  - Added `FrameUploadReservation`: Drop rolls back uncommitted bytes; `commit(actual)` reconciles the preflight estimate with the actual staging read size.
+  - Added `frame_upload_budget(frame)`: a short mutex selects a shared `Arc` for the current frame. Older-frame callers cannot roll the global frame backward; outstanding old-frame guards retain their own counter and cannot subtract from the new frame.
+  - Replaced the old `FRAME.swap()` plus `SPENT.store(0)` reset and the check-then-add counter with the shared per-frame reservation object.
+  - `State::heap_textures()` reserves `texture::title_span(resource, first)` before `ahead::take()` or `readable()`; the reservation is committed against the actual `texture::staged()` read bytes. Table-only and unchanged slots do not reserve. Every break/continue/error path drops an uncommitted guard automatically.
+  - The early/bake pass still receives an allowance additive to bytes already spent when that pass begins; concurrent passes share the same CAS counter.
+- Added tests in `draw.rs`:
+  - `concurrent_reservations_never_exceed_the_frame_limit`
+  - `rollback_commit_and_frame_replacement_are_isolated`
+
+### Important estimate correction
+
+The staging source audit confirmed `Staging.read` is the full selected mip span (`layout.bytes_from(first)`) even when some title pages are absent: absent pages are zero-filled. Therefore the preflight reservation uses the full `title_span()`, not merely the mapped-byte count. This avoids under-reserving partially mapped textures.
+
+### Safety and correctness notes
+
+- No unsafe blocks were added in `draw.rs`.
+- The reservation guard owns an `Arc<FrameUploadBudget>`; a frame rollover replaces only the global Arc. It cannot reset or corrupt an older frame's counter.
+- If the actual staged byte count exceeds the preflight estimate, the code accounts for the full actual count and emits a warning rather than silently undercounting. This should be zero in normal operation; any warning indicates the preflight bound needs correction.
+- The frame selector rejects stale older-frame work after a newer frame budget has been installed.
+- No pipeline cache, resource retirement, DirectStorage buffer reuse, or D3D12 state filtering code was changed.
+
+### Stage 2B commits
+
+- `cf6611974952431d8a7f6daa19ef3a341cdc2e68` — per-frame CAS reservation and RAII guard.
+- `dd5b1acbceb20ecd58a6cb51dc06dbbaad59bcd9` — reserve the full selected staging span for partially mapped textures.
+
+### Stage 2 verification
+
+- Target Rust files modified in Stages 2A/2B: **2** (`resource.rs`, `draw.rs`).
+- Added tests: **5** total (3 pending-memory admission tests; 2 per-frame budget tests).
+- New unsafe blocks: **1**, with the invariant documented above. No other unsafe blocks modified.
+- Rust unsafe audit remains **16 / 260** files inspected; 244 remain. The one new block was reviewed locally but this does not count as a full semantic re-audit of the whole file.
+- `cargo check`: **not run**.
+- `cargo test`: **not run**.
+- `cargo clippy`: **not run**.
+- GitHub commit status and commit-associated workflow results were empty for the checked head; no CI validation is available to report.
+- No FPS, RAM, GTT, stability, or device-loss improvement is claimed until the local build and game run validate these changes.
+
+Rejected during Stage 2: post-upload-only CAS; counting only mapped bytes for a staging buffer that still reads the full mip span; resetting a shared counter while older RAII guards can still roll back; setting `host.refused` on temporary admission denial; publishing a host texture before its reservation is reconciled.
+
+Next: Stage 3 fence-safe staging, residency/eviction and copy-path audit. Revisit the staging-version fence proof and all tiled-backing admission paths before changing reuse or retirement behavior.
