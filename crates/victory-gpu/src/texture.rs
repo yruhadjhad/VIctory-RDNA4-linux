@@ -347,13 +347,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .CopyTextureRegion(&*rows(of_written), 0, 0, 0, &*part(from, index), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                .CopyTextureRegion(&*part(to, index), 0, 0, 0, &*rows(of_read), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
@@ -958,7 +958,7 @@ impl PreludeUpload {
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-                // Borrowed COM pointer; the resource owner remains alive through recording.
+                // Owned temporary COM reference; CopyLocation releases it after recording.
                 pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -966,8 +966,8 @@ impl PreludeUpload {
                 },
             });
             let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-                // Borrowed COM pointer; the owning Arc or host list retains the buffer.
-                pResource: std::mem::ManuallyDrop::new(Some(&self.staging.buffer.clone())),
+                // Owned temporary COM reference; CopyLocation releases it after recording.
+                pResource: std::mem::ManuallyDrop::new(Some(self.staging.buffer.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -977,7 +977,7 @@ impl PreludeUpload {
                 },
             });
             // SAFETY: an open prelude list; both locations name live resources.
-            unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { cmd_list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
         }
     }
 }
@@ -1019,19 +1019,19 @@ fn prefill_levels(
     host_list.keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed COM pointer; the resource owner remains alive through recording.
+            // Owned temporary COM reference; CopyLocation releases it after recording.
             pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         });
         let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed COM pointer; the owning Arc or host list retains the buffer.
-            pResource: std::mem::ManuallyDrop::new(Some(&buffer.clone())),
+            // Owned temporary COM reference; CopyLocation releases it after recording.
+            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         });
         // SAFETY: an open list; both locations name live resources.
-        unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { cmd_list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
@@ -1085,19 +1085,19 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed COM pointer; the resource owner remains alive through recording.
+            // Owned temporary COM reference; CopyLocation releases it after recording.
             pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         });
         let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
             // Borrowed COM pointer; the host list retains the buffer until its fence retires.
-            pResource: std::mem::ManuallyDrop::new(Some(&buffer.clone())),
+            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         });
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
     }
 }
 
@@ -1153,19 +1153,19 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
             // SAFETY: a mapped buffer of `bytes` bytes, just made.
             unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
             let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
-                // Borrowed COM pointer; the resource owner remains alive through recording.
+                // Owned temporary COM reference; CopyLocation releases it after recording.
                 pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
             });
             let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
                 // Borrowed COM pointer; the host list retains the buffer until its fence retires.
-                pResource: std::mem::ManuallyDrop::new(Some(&buffer.clone())),
+                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             });
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the
