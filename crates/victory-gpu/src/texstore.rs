@@ -97,7 +97,7 @@ fn live_limit() -> u64 {
 struct Kept {
     map: HashMap<u128, (Arc<Vec<u8>>, u64)>,
     /// Ordered LRU index: avoids scanning the full cache for every eviction.
-    lru: std::collections::BTreeSet<(u64, u128)>,
+    lru: std::collections::VecDeque<(u64, u128)>,
     bytes: u64,
     tick: u64,
     /// Blobs let go to stay within the limit, since the start.
@@ -115,12 +115,24 @@ impl Kept {
     fn get(&mut self, blob: u128) -> Option<Arc<Vec<u8>>> {
         self.tick += 1;
         let tick = self.tick;
-        self.map.get_mut(&blob).map(|(bytes, used)| {
-            self.lru.remove(&(*used, blob));
+        let found = self.map.get_mut(&blob).map(|(bytes, used)| {
             *used = tick;
-            self.lru.insert((tick, blob));
             bytes.clone()
-        })
+        });
+        if found.is_some() {
+            self.lru.push_back((tick, blob));
+            self.compact_lru();
+        }
+        found
+    }
+
+    /// Accesses append in O(1). Stale access records are compacted only after
+    /// the queue grows well beyond the number of live blobs.
+    fn compact_lru(&mut self) {
+        if self.lru.len() > self.map.len().saturating_mul(4).saturating_add(1024) {
+            let map = &self.map;
+            self.lru.retain(|(used, blob)| map.get(blob).is_some_and(|(_, current)| current == used));
+        }
     }
 
     /// Lets the least recently used go until at most `limit` bytes are kept,
@@ -147,15 +159,18 @@ impl Kept {
 
     /// Lets the least recently used go; its size, or `None` if none is kept.
     fn evict_oldest(&mut self, gone: &mut Gone) -> Option<u64> {
-        let &(used, blob) = self.lru.first()?;
-        self.lru.pop_first();
-        let (bytes, stored_used) = self.map.remove(&blob)?;
-        debug_assert_eq!(stored_used, used, "LRU index and cache map diverged");
-        let len = bytes.len() as u64;
-        self.bytes -= len;
-        self.evicted += 1;
-        gone.push(bytes);
-        Some(len)
+        while let Some((used, blob)) = self.lru.pop_front() {
+            if self.map.get(&blob).is_some_and(|(_, current)| *current == used) {
+                let (bytes, stored_used) = self.map.remove(&blob)?;
+                debug_assert_eq!(stored_used, used, "LRU queue and cache map diverged");
+                let len = bytes.len() as u64;
+                self.bytes -= len;
+                self.evicted += 1;
+                gone.push(bytes);
+                return Some(len);
+            }
+        }
+        None
     }
 
     /// Keeps `bytes` if room for them within `limit` is made by letting older
@@ -177,7 +192,8 @@ impl Kept {
             self.tick += 1;
             self.bytes += len;
             self.map.insert(blob, (bytes.clone(), self.tick));
-            self.lru.insert((self.tick, blob));
+            self.lru.push_back((self.tick, blob));
+            self.compact_lru();
         }
         gone
     }
@@ -483,7 +499,7 @@ mod tests {
         assert!(kept.get(1).is_some() && kept.get(3).is_some() && kept.get(4).is_some());
         assert_eq!((kept.bytes, kept.evicted), (300, 1));
         assert_eq!(kept.lru.len(), kept.map.len());
-        assert_eq!(kept.lru.first().map(|(_, blob)| *blob), Some(3));
+        assert_eq!(kept.lru.front().map(|(_, blob)| *blob), Some(3));
         // Too large alone: not kept, and nothing else is let go for it.
         kept.insert(5, &blob(400), 300);
         assert!(kept.get(5).is_none());
