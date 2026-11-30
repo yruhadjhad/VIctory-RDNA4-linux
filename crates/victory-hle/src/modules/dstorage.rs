@@ -325,7 +325,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -789,6 +789,20 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Worker count shared by the file-handle pool and the scheduler.
+/// `VICTORY_DSTORAGE_WORKERS` can reserve CPU capacity for the renderer;
+/// values outside 1..=32 are clamped rather than spawning an unbounded pool.
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let configured = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        configured.unwrap_or(available).clamp(1, 32)
+    })
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -818,7 +832,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
