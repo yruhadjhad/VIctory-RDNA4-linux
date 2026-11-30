@@ -1621,8 +1621,44 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Scratch buffers are private to each DirectStorage worker. Reusing them
+/// avoids allocating and freeing compressed source and intermediate buffers
+/// for every request.
+thread_local! {
+    static DSTORAGE_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Maximum combined scratch capacity retained by one worker. Large one-off
+/// requests are allowed, but their buffers are released after completion.
+fn scratch_keep_bytes() -> usize {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_SCRATCH_KEEP_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 128)
+            .saturating_mul(1 << 20)
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    DSTORAGE_SCRATCH.with_borrow_mut(|scratch| {
+        let result = execute_with_scratch(request, scratch);
+        if scratch.0.capacity().saturating_add(scratch.1.capacity()) > scratch_keep_bytes() {
+            scratch.0 = Vec::new();
+            scratch.1 = Vec::new();
+        }
+        result
+    })
+}
+
+fn execute_with_scratch(
+    request: &Request,
+    scratch: &mut (Vec<u8>, Vec<u8>),
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1647,13 +1683,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
+    let (source_buffer, intermediate_buffer) = (&mut scratch.0, &mut scratch.1);
+    let source = read_source(request, source_buffer)
+        .map_err(|hr| fail(hr, "reading the source"))?;
+    // The console's order: zlib first, then BCPack. Reuse a second worker-local
+    // buffer for this stage rather than allocating a new Vec per request.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+        intermediate_buffer.resize(request.intermediate_size as usize, 0);
+        let n = inflate(&source, intermediate_buffer).map_err(|hr| fail(hr, "zlib"))?;
+        intermediate_buffer.truncate(n);
+        Cow::Borrowed(intermediate_buffer.as_slice())
     } else {
         source
     };
@@ -1761,16 +1800,19 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(
+    request: &Request,
+    scratch: &'a mut Vec<u8>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    scratch.resize(size, 0);
+    read_into(request, scratch)?;
+    Ok(Cow::Borrowed(scratch.as_slice()))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
