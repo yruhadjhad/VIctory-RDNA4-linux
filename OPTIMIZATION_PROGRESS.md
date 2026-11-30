@@ -418,3 +418,34 @@ Finding:
 - Extend pressure admission to every runtime-owned allocation class where deferral/eviction is semantically safe; do not reject title-required resources without a defined fallback.
 - Keep host physical-memory/commit pressure separate from DXGI segment budgets and AMDGPU GTT capacity.
 
+
+
+### Stage 19 — Combine texture due scan and census
+
+Status: **implemented; regression test added; not executed locally.**
+
+File/functions:
+- `crates/victory-gpu/src/descriptor/host.rs`
+- `TextureQueue::all_due_and_census()`
+- `TextureQueue::due()`
+- `TextureQueue::census()`
+- `HostHeap::texture_slots_due()`
+
+Commits:
+- Combined traversal: `9019d80506896d022ee22bc3da287acc17121d16`
+- Test borrow correction: `bc44164548196c942f798671b9e5011ffe7fd305`
+
+Change:
+- Previously, `texture_slots_due()` called `all_due()` and `census()` separately under the same lock. Both traversed the complete descriptor-slot BTreeMap.
+- They now share one traversal that computes due candidates and all five census counters together.
+- When `max == 0`, the traversal computes census only and does not allocate due vectors.
+- Added a consistency test comparing the combined snapshot against the separate test helpers.
+
+Structural impact:
+- Removes one full scan of every queued texture slot per normal texture pass.
+- Reduces repeated BTreeMap traversal and lock-held work; exact CPU-time savings are not measured.
+- Does not cap or discard the main texture queue. The 35,000-entry queue is a set of active descriptor slots, naturally bounded by the descriptor heap, not evidence of an unbounded duplicate-job queue.
+- No GPU/GTT or copy-byte change expected directly.
+- No unsafe code added or modified.
+- Verification: test added, not executed locally by explicit user direction.
+
