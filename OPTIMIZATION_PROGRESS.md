@@ -1277,3 +1277,6 @@ Status: **targeted unsafe reduction implemented; broad 260-file audit remains in
 - The target's `.github/workflows/ci.yml` runs Clippy (default and all-features), default tests, and diagnostics tests on pull requests; push triggers are only `main` and `a-publier`. It has no `workflow_dispatch` trigger. I did not open a pull request or push to a release branch just to trigger CI. No build/test result is claimed.
 
 Next: continue the semantic unsafe audit file by file, starting with `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs`; then review Stage 4 changes against the local Windows cross-build and game logs.
+
+
+CI follow-up: GitHub Actions currently reports **0 runs** for `laptop-860m-30fps-memory`. The workflow is configured for pull requests and pushes to `main` / `a-publier`, not pushes to this working branch. No pull request was opened. Local Cargo commands remain unexecuted.
