@@ -2083,6 +2083,44 @@ mod title_memory_tests {
         assert!(staging_is_exclusive(&second_version, 0, 0));
     }
 
+    #[test]
+    fn concurrent_lists_cannot_reuse_an_in_flight_staging_version() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let shared = Arc::new(());
+        let first_list = Arc::clone(&shared);
+        let gate = Arc::new(Barrier::new(2));
+        let worker_gate = Arc::clone(&gate);
+        let worker = thread::spawn(move || {
+            worker_gate.wait();
+            assert!(
+                !staging_is_exclusive(&first_list, 41, 40),
+                "the first list's in-flight fence prevents reuse"
+            );
+        });
+
+        gate.wait();
+        assert!(
+            !staging_is_exclusive(&shared, 41, 40),
+            "the table cannot mutate bytes while another list owns them"
+        );
+        let second_version = Arc::new(());
+        let second_list = Arc::clone(&second_version);
+        assert!(!Arc::ptr_eq(&shared, &second_version));
+        assert!(!staging_is_exclusive(&second_version, 42, 41));
+
+        worker.join().expect("staging lease check thread");
+        drop(first_list_guard(&shared));
+        drop(second_list);
+        assert!(staging_is_exclusive(&shared, 41, 41));
+    }
+
+    // A named clone makes the simulated list ownership visible in the test.
+    fn first_list_guard<T>(staging: &Arc<T>) -> Arc<T> {
+        Arc::clone(staging)
+    }
+
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
