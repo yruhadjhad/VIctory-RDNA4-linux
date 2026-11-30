@@ -129,13 +129,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader
 }
 
+fn prune_expired<T>(entries: &mut HashMap<[u8; 32], Weak<T>>) {
+    entries.retain(|_, entry| entry.strong_count() != 0);
+}
+
 /// Remove lookup entries whose shader is no longer owned by a live pipeline.
 /// The table is deliberately weak: it shares live shaders without extending
 /// their lifetime beyond the title's pipelines and pending pipeline work.
 pub(crate) fn trim_shaders() {
     let mut table = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shaders) = table.as_mut() {
-        shaders.retain(|_, shader| shader.strong_count() != 0);
+        prune_expired(shaders);
     }
 }
 
@@ -846,6 +850,22 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    #[test]
+    fn shader_cache_prunes_only_expired_weak_entries() {
+        let live = Arc::new(());
+        let dead = Arc::new(());
+        let mut entries: HashMap<[u8; 32], Weak<()>> = HashMap::new();
+        entries.insert([0; 32], Arc::downgrade(&live));
+        entries.insert([1; 32], Arc::downgrade(&dead));
+        drop(dead);
+
+        prune_expired(&mut entries);
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries.get(&[0; 32]).and_then(Weak::upgrade).is_some());
+        assert!(!entries.contains_key(&[1; 32]));
     }
 
     #[test]
