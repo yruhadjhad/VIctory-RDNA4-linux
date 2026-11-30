@@ -88,6 +88,21 @@ record GetWriteWatch duration and call counts. The pipeline library also already
 mapped-file pages after quiet periods, while shader-cache entries are weakly held and
 pruned. Those mechanisms are being audited and measured before deeper redesign.
 
+### Profile Wine/Proton syscall and synchronization overhead
+
+Before changing Wine synchronization or memory-mapping behavior, capture a syscall summary
+for the full Proton/Wine process tree:
+
+```bash
+bash scripts/linux/profile-wine-syscalls.sh
+```
+
+The report is written to `~/Games/victory/logs/wine-syscalls-*.log`. It summarizes
+futex, GPU ioctl, virtual-memory, file I/O, event and process syscalls. This is a
+diagnostic run only: ptrace adds overhead, so do not compare its FPS to normal runs.
+Use the syscall counts and wall-time totals to choose a hot path, then benchmark again
+without tracing. Set `STRACE_SYSCALLS=futex,ioctl,mmap,mprotect,munmap` to narrow it.
+
 ## How to run it on Linux
 
 Built on Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin); no Windows machine needed.
