@@ -187,7 +187,6 @@ mod tests {
     fn concurrent_misses_convert_the_same_key_once() {
         use std::sync::{Arc, Barrier};
         use std::thread;
-        use std::time::Duration;
 
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
