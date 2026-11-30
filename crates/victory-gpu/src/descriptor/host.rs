@@ -6517,8 +6517,10 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         for i in 0..32u32 {
             q.written(i, u64::from(i), u64::from(i % 3), false);
         }
-        q.later(2, q.slots[&2].write, 1, 4);
-        q.hold(4, q.slots[&4].write, 20);
+        let write2 = q.slots[&2].write;
+        q.later(2, write2, 1, 4);
+        let write4 = q.slots[&4].write;
+        q.hold(4, write4, 20);
         let (due, census) = q.all_due_and_census(5, true);
         assert_eq!(TextureQueue::in_order(due, 16), q.due(5, 16));
         assert_eq!(census, q.census(5));
