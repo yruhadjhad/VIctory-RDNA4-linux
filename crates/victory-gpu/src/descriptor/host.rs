@@ -1214,6 +1214,8 @@ type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        // A new write supersedes any previous full-card hold for this slot.
+        self.held.remove(&index);
         if !self.restored.is_empty() {
             self.restored.remove(&index);
         }
@@ -1224,6 +1226,10 @@ impl TextureQueue {
 
     fn take_out(&mut self, index: u32) -> bool {
         let was = self.slots.remove(&index).is_some();
+        // A held entry is only meaningful while its exact queued write lives.
+        // Remove it here rather than retaining stale indices until card room
+        // returns (which may be much later or never).
+        self.held.remove(&index);
         if was {
             self.queued.set(index, false);
         }
@@ -6483,6 +6489,24 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(7, 4, 4, false);
         q.recheck(7, q.due(4, 10)[0].1, 5, (0x1000, 0x2000), 6, 0, 4, false);
         assert_eq!(q.checked(7).map(|c| c.5), Some(false));
+    }
+
+    #[test]
+    fn stale_full_card_holds_are_removed_on_rewrite_and_completion() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let first = q.slots[&7].write;
+        q.hold(7, first, 100);
+        assert_eq!(q.held.get(&7), Some(&first));
+
+        // A new write supersedes the old held write and is due on its own.
+        q.written(7, 2, 2, false);
+        assert!(!q.held.contains_key(&7));
+        let second = q.slots[&7].write;
+        q.hold(7, second, 100);
+        assert!(q.done(7, second), "completion removes the queued slot");
+        assert!(!q.held.contains_key(&7));
+        assert!(q.slots.is_empty());
     }
 
     #[test]
