@@ -573,3 +573,34 @@ Unsafe-audit inventory:
 - Stage 2 remains open until each Rust file is actually scanned and each unsafe block / unsafe impl is reviewed against its ownership, aliasing, lifetime, and FFI invariants.
 
 Verification remains unchanged: no Cargo, Clippy, sanitizer, benchmark, or runtime checks were executed in this source-only session.
+
+
+## Stage 33 — Bound asynchronous texture-store memory (2026-11-30)
+
+Commit: `70ac2668766731b728e04d9e0a98f293641152a5`
+
+Changed `crates/victory-gpu/src/texstore.rs`:
+- Replaced the unbounded `mpsc::channel<Job>` with `mpsc::sync_channel<Job>(2)`.
+- Changed the stored sender type to `SyncSender<Job>`.
+- Changed producer submission to non-blocking `try_send`. If the worker is behind, the optional persistence job is dropped rather than blocking the render thread or retaining an unbounded number of full `tiled.to_vec()` copies.
+- The worker can have one job in progress plus at most two waiting jobs. This bounds queued texture-store payload memory to at most two full texture copies, in addition to the one currently being processed.
+- Texture-store persistence is an optimization/cache, not the live upload path; dropping a saturated persistence job does not discard a texture upload to the game.
+
+Expected structural impact: prevents disk/index throughput from creating unbounded host-memory growth in this optional cache path. No FPS or measured RAM claim is made. No unsafe code was added.
+
+Verification: not run. The existing GitHub Actions workflow only triggers on pull requests and pushes to `main` / `a-publier`; this branch commit has no associated workflow run or status check. Do not infer CI success.
+
+## Stage 2 unsafe audit — partial inventory, not complete
+
+The recursive Git tree reports 260 Rust files. A direct source scan was performed on 16 files (8 high-impact GPU files and 8 application / adjacent files). It found unsafe operations in host.rs, resource.rs, texture.rs, pool.rs, draw.rs, descriptor.rs, memory.rs, memcpy.rs, and run.rs; several other scanned files had none. This is a targeted partial scan only, not the requested 260-file exhaustive audit. No unsafe block was removed or reclassified solely from keyword counts. Full audit remains open.
+
+## Remaining campaign status (honest closeout)
+
+Not complete:
+- Fence-safe staging reuse remains unresolved. The current shared staging mapping can be refreshed by a later list while an earlier GPU copy may still be reading it; list-deferred ownership protects lifetime, not cross-list write/read synchronization. A correct fix needs submission-fence-aware versions or waits, not a frame counter.
+- Integrated GPU budget/residency accounting still needs full end-to-end review, including DXGI budget semantics under the active translation layer and UMA heap mapping.
+- Incremental texture queue indexing and bounded due-work scheduling are only partially addressed by earlier commits; the descriptor-slot backlog has not been fully reworked.
+- Pool fragmentation, all retirement paths, descriptor handle generations/lifetimes, copy fast paths, and telemetry consistency still need a complete cross-file audit.
+- Stress tests and runtime performance measurements remain unexecuted.
+
+This ledger intentionally distinguishes confirmed source changes from outstanding work. No campaign-complete claim is authorized until the remaining items have actual source fixes, regression coverage, and available CI results. User-side runtime testing is still deferred until the source campaign is ready.
