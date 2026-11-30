@@ -9577,7 +9577,9 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: desc is a buffer upload resource; Map is called on the
+        // live resource returned by CreateCommittedResource. Its mapping stays
+        // valid while the returned COM resource remains alive.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
@@ -9591,7 +9593,11 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, None, Some(&mut data))?;
+                    if data.is_null() {
+                        return Err(windows::core::Error::empty());
+                    }
+                    Ok(())
                 })
         };
         #[cfg(feature = "diagnostics")]
