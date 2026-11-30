@@ -119,8 +119,24 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+fn kept_limit(on_card: bool, limited_host: bool) -> u64 {
+    if on_card || limited_host { 256 << 20 } else { 768 << 20 }
+}
+
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    kept_limit(on_card(), crate::residency::limited_host_ram())
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::kept_limit;
+
+    #[test]
+    fn limited_host_ram_keeps_a_smaller_shadow_send_pool() {
+        assert_eq!(kept_limit(false, true), 256 << 20);
+        assert_eq!(kept_limit(true, false), 256 << 20);
+        assert_eq!(kept_limit(false, false), 768 << 20);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
