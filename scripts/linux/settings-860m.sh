@@ -23,6 +23,8 @@
 # high-end policy can retain up to 4 GiB of empty texture blocks when the card
 # appears to have room, which is not appropriate for a shared-memory APU.
 : "${VICTORY_POOL_SPARES:=2}"
+# Keep a small idle command-prelude cache; active lists are unaffected.
+: "${VICTORY_PRELUDES_KEPT:=32}"
 
 # Reserve CPU capacity for the renderer and Wine/VKD3D submission threads.
 # Override with VICTORY_DSTORAGE_WORKERS=... when measuring other values.
