@@ -23,7 +23,7 @@ Do not equate system RAM availability, visible VRAM aperture, GTT capacity, DXGI
 
 ## Stage 1 — Repository and hotspot map
 
-Status: **initial mapping recorded; exhaustive inventory pending local tree access and executable inspection.**
+Status: **repository tree enumerated; architecture map expanded; unsafe inventory still pending.**
 
 ### Architecture map from inspected source and prior verified project context
 
@@ -62,13 +62,13 @@ No new unsafe code has been added. No claim is made that all unsafe blocks have 
 
 ### Stage 1 verification
 
-- Repository metadata and selected source files fetched from branch `laptop-860m-30fps-memory`.
+- Repository tree fetched from branch `laptop-860m-30fps-memory`: 316 files total, including 260 Rust source files. Relevant GPU texture, descriptor, resource, residency, pool, submission, shadow, and staging modules were identified.
 - Cargo check: **not run** (no local worktree/build environment exposed through the GitHub repository interface).
 - Cargo test: **not run** for the same reason.
 - Cargo clippy: **not run** for the same reason.
 - Benchmarks/runtime: **not run**; require the user's Fedora machine and game.
 - Structural impact: documentation only. No change to GPU memory, GTT usage, queue depth, copies, CPU overhead, or unsafe behavior.
-- Commit hash: recorded below after this file is committed.
+- Commit hash: `22955934df4aa09b4b04c74d8ee7e3259b5cee9f`.
 
 ## Stage queue
 
@@ -107,3 +107,113 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 Also run any repository-defined benchmarks and focused tests discovered during Stage 1/2. Record exact commands, exit status, warnings, test counts, and hardware/runtime conditions. Then perform an actual game run and capture pre-failure memory/queue telemetry before claiming runtime improvement.
+
+
+## Campaign execution update — preparatory queue fixes
+
+The user explicitly authorized source optimization without waiting for local-machine verification. Work will continue on source-level correctness, tests, bounded data structures, and static reasoning. No claim of successful Cargo execution or hardware performance is made.
+
+The following queue-focused fixes were committed early while mapping the relevant code. They are recorded as preparatory implementation, not as a claim that the earlier-numbered stages are complete.
+
+### Preparatory Stage 5 — Speculative upload-ahead queue admission
+
+Status: **implemented; tests added; not executed locally.**
+
+Files/functions:
+- `crates/victory-gpu/src/texture/ahead.rs`
+- Added `reserve_in()`, `reserve()`, `release_in()`, and `release()`.
+- `claim()` now atomically reserves the exact staging byte count after the staging footprint is known.
+- Added a hard cap of 512 pending/in-flight jobs in addition to the existing byte ceiling.
+- `finish()` releases both byte and job reservations.
+
+Commits:
+- Implementation: `312df70f7fac38b771004b2bcce261768a81004e`
+- Follow-up syntax correction: `fce432627d40c21782137acc5970bc1976ba9d66`
+
+Structural impact:
+- Closes the load-then-fetch_add race where multiple concurrent claimers could all pass the same pre-check and oversubscribe the upload-ahead byte budget.
+- Caps tiny-job accumulation at 512 jobs; byte cap remains 32 MiB on limited-host mode and 96 MiB otherwise.
+- Bounds only the speculative upload-ahead queue, not the main descriptor texture queue that produced the 35,276-slot runtime observation.
+- No measured change to GPU memory, GTT, frame time, or CPU overhead. The change bounds host staging/job admission and should reduce worst-case queue retention.
+- No unsafe code added or modified.
+- Tests added: byte/job cap and concurrent reservation oversubscription.
+- Verification: not run locally by explicit user direction.
+
+### Preparatory Stage 6 — Bounded texture backlog ordering
+
+Status: **implemented; stress-style unit test added; not executed locally.**
+
+Files/functions:
+- `crates/victory-gpu/src/descriptor/host.rs`
+- `TextureQueue::in_order()`
+
+Changes:
+- Preserve priority for previously inspected entries.
+- Preserve the existing newest/oldest alternation for fresh entries.
+- Use `select_nth_unstable_by` to select only candidates that can be returned, then sort the bounded selection rather than sorting every due entry.
+- Add a 20,000-entry backlog ordering test.
+
+Commits:
+- Implementation: `a8aca2aa2687b2b00d07e13335247ff21628edce`
+- Follow-up oldest-tail selection correction: `54ed58955fb832bfd2373818470ba830f320219c`
+
+Structural impact:
+- Changes ordering work from sorting the entire due set to linear partition plus sorting at most the requested result count (normally 4,096), while preserving the intended selection policy.
+- The current `all_due()` still scans and materializes all due entries. That is a remaining hotspot for a later incremental-index stage.
+- No GPU/GTT/copy impact expected directly. Potential CPU and temporary sort-work reduction is structural only, not benchmarked.
+- No unsafe code added or modified.
+- Verification: not run locally by explicit user direction.
+
+### Preparatory Stage 7 — Stale full-card hold cleanup
+
+Status: **implemented; regression test added; not executed locally.**
+
+Files/functions:
+- `crates/victory-gpu/src/descriptor/host.rs`
+- `TextureQueue::insert()`
+- `TextureQueue::take_out()`
+
+Changes:
+- A new slot write removes any prior full-card hold for that slot.
+- Removing/completing a slot also removes its held entry immediately.
+- Added a test covering rewrite and completion cleanup.
+
+Commits:
+- Implementation: `d8467ad7786d4dbe4dacee1c707bd87c6c552be7`
+- Test correction: `ac9a2b87af938c51949c86a066f783ab34ed2ab0`
+
+Structural impact:
+- Prevents stale entries in `TextureQueue::held` from retaining slot indices until a future card-room event. If the card never regains room, those stale entries no longer accumulate after the associated slots are rewritten or completed.
+- The map is still bounded by slot indices, but now tracks only active holds.
+- No direct GPU/GTT/copy impact. Small host-memory retention reduction; no measured amount.
+- No unsafe code added or modified.
+- Verification: not run locally by explicit user direction.
+
+## Newly discovered bottlenecks and generated stages
+
+These are appended to the roadmap; they do not replace the original 18 stages.
+
+19. **Incremental due-queue indexing and census** — `TextureQueue::all_due()` scans every queued slot and builds full due vectors before selecting at most 4,096. Investigate a due-frame index or bounded selection during traversal, plus cached/incremental census counters. Preserve newest/oldest fairness and all recheck semantics.
+20. **Upload-ahead worker failure semantics** — `Worker::work()` logs a failed `copy()` but currently calls `finish(jobs)` unconditionally. Audit failure points before and after command execution/fence signal. Never mark a texture uploaded or release resources as though a copy succeeded when the completion state is unknown. Distinguish safe pre-submit fallback from device-loss/in-flight cases.
+21. **Texture staging map retention and lock contention** — inspect `texture::STAGING`, per-thread scratch, `texlate::PARTLY`, descriptor `WAITING`/`SHORT`, and resource teardown paths for stale keys, high-water capacities, and lock hold times.
+22. **Complete unsafe inventory across the 260 Rust files** — enumerate every unsafe block, unsafe function, unsafe trait implementation, raw pointer conversion, FFI entrypoint, and GPU lifetime boundary. Group by subsystem and audit all invariants before any new unsafe fast path.
+23. **GPU resource admission telemetry consistency** — trace how DXGI local/non-local budgets, AMDGPU GTT, pool credits, buffer mirrors, target reserves, and resource-kind counters are sourced and combined. Do not infer GTT capacity from DXGI non-local budget or treat the two as interchangeable.
+24. **Descriptor-slot and resource-owner retention** — audit per-slot kept resource references, table lifetimes, and stale descriptor maps; ensure resource references are released only after both title slot replacement and GPU fence completion.
+25. **Host-copy refresh batching and dirty-span coalescing** — inspect shadow/watch/copy paths for overlapping ranges, redundant refreshes, repeated map/unmap, and copy amplification. Preserve byte-exact title-visible semantics.
+26. **Pipeline creation/fallback overhead isolation** — inspect pipeline cache misses, FSR4 deserialize fallback handling, shader compilation scheduling, and first-bind stalls. Keep correctness and avoid treating cache fallback warnings as the device-loss cause without evidence.
+27. **Allocation-failure recovery state machine** — audit E_OUTOFMEMORY, failed resource creation, upload retry windows, partial staging setup, and device-removed propagation. Ensure failed allocations do not leave stale state or mark incomplete resources ready.
+28. **Pool fragmentation and free-range complexity** — audit `Ranges`, texture/staging pools, coalescing, block retention, and worst-case search complexity. Add adversarial fragmentation tests and bounded spare policies.
+29. **Per-frame work budget fairness** — inspect early texture passes, bake exceptions, catch-up multipliers, and pass time/byte budgets. Ensure required visible work cannot be starved by repeated high-priority stale entries and speculative work stops under pressure.
+30. **Second full copy-path inventory** — map all title-to-host, host-to-title, readback, staging, mirror, detile, format-conversion, and bounce-buffer copies; classify unavoidable vs duplicate and add counters for bytes and allocations.
+31. **Stress and adversarial queue tests** — cover repeated slot rewrite/hold/remove cycles, 100k-entry queues, tiny texture storms, simultaneous upload claims, device-loss interruption, and long-lived pool churn.
+
+## Current ordering checkpoint
+
+- Stage 1: tree and architecture map recorded; inventory not yet exhaustive.
+- Stage 2: pending.
+- Stage 3: pending.
+- Stage 4: pending.
+- Preparatory implementations corresponding to Stages 5, 6, and 7 have been committed before completing Stages 2–4; this sequencing deviation is explicit.
+- Stages 8–18: pending.
+- Generated Stages 19–31: queued from source findings above.
+
