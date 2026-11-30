@@ -3716,18 +3716,14 @@ mod tests {
         assert!(allocation_info2(std::ptr::null_mut(), 0, 0, 0, std::ptr::null(), std::ptr::null_mut()).is_null());
 
         let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let out_ptr = &mut out as *mut AllocationInfo;
         let dangling = std::ptr::dangling::<ResourceDesc>();
-        assert_eq!(
-            allocation_info(&mut out, 0, 0, 0, dangling),
-            &mut out as *mut AllocationInfo
-        );
+        assert_eq!(allocation_info(out_ptr, 0, 0, 0, dangling), out_ptr);
         assert_eq!(out, AllocationInfo { size: 0, alignment: KIB_64 });
 
         let mut out = AllocationInfo { size: 0, alignment: 0 };
-        assert_eq!(
-            allocation_info(&mut out, 0, 0, 1, std::ptr::null()),
-            &mut out as *mut AllocationInfo
-        );
+        let out_ptr = &mut out as *mut AllocationInfo;
+        assert_eq!(allocation_info(out_ptr, 0, 0, 1, std::ptr::null()), out_ptr);
         assert_eq!(out, AllocationInfo { size: u64::MAX, alignment: 0 });
     }
 
