@@ -23,6 +23,10 @@
 # high-end policy can retain up to 4 GiB of empty texture blocks when the card
 # appears to have room, which is not appropriate for a shared-memory APU.
 : "${VICTORY_POOL_SPARES:=2}"
+
+# Reserve CPU capacity for the renderer and Wine/VKD3D submission threads.
+# Override with VICTORY_DSTORAGE_WORKERS=... when measuring other values.
+: "${VICTORY_DSTORAGE_WORKERS:=6}"
 : "${VICTORY_RIPE_BLOCKS:=2}"
 
 # Limit duplicated host copies of title-filled textures. This is not a cap on
