@@ -859,3 +859,60 @@ Status: **source study recorded; no Protonida code copied; Stage 2 implementatio
 - Rejected: copying Protonida's unchanged `SPENT` check-then-add; treating its `REST` delay as fence completion; copying its failed-upload completion behavior; blindly porting discrete-GPU budget thresholds or NVIDIA-specific renderer code.
 
 Next: implement Stage 2A and 2B on `laptop-860m-30fps-memory`, beginning with a complete call-site audit of `hosted()`, `host_texture()`, `filled_texture_bytes()`, `card_has_room()`, `sweep_for_texture_budget()`, and every `SPENT` read/write/reset path.
+
+
+## Stage 2 — Target-side admission audit before implementation (2026-11-30)
+
+Status: **call paths inspected; implementation deliberately not committed yet.** The audit exposed two details that make a simplistic counter patch unsafe.
+
+### Exact target paths inspected
+
+- `crates/victory-gpu/src/resource.rs`
+  - `Hosted::made` is a per-resource `Mutex<Option<Made>>`. It prevents duplicate host-copy construction for one title resource, but it does not serialize allocations across different resources.
+  - `hosted(this, make)` holds that per-resource mutex while it may create a tiled reserved texture with `host_texture_as(..., reserved=true)`, attempt `tiles::Tiled::make()`, fall back to `host_texture(desc.from_level(base), ...)`, optionally create a depth/UAV twin, construct `HostTexture`, and finally increment `KINDS[1]` by `host.bytes` when `fills(desc)`.
+  - `host_texture_as()` can create a committed resource, a reserved resource, or a pooled texture via `pool::texture()`. The pooled path is conditional on a fillable texture, single sample, no clear value, supported non-XOR layout, and successful pool allocation.
+  - `HostTexture::bytes` is logical host texture bytes. For a tiled reserved texture, this is zero and physical tile backing is tracked separately by `tiles::given_total()`.
+  - `filled_texture_bytes()` currently returns live `KINDS[1] + tiles::given_total()`; `room()` and `sweep_for_texture_budget()` use this accounting, with retirement handled separately.
+  - `card_has_room()` computes local and shared DXGI headroom using `used - pool_room + buffer_room + target_room`. It is currently a boolean query and does not accept a pending allocation size.
+- `crates/victory-gpu/src/draw.rs`
+  - `State::heap_textures()` owns a static frame number and `SPENT: AtomicU64`.
+  - Frame rollover is currently `FRAME.swap(frame)` followed by `SPENT.store(0)`; a new reservation design must not allow an old-frame rollback to subtract from the new frame's counter.
+  - The per-item loop checks `SPENT.load()` before resolving the slot to a resource. The actual upload size is read later from `texture::staged(resource, ...)`, after `readable()` has recorded or queued the work; only then does it call `SPENT.fetch_add(bytes)`.
+  - Therefore merely replacing the final `fetch_add` with CAS would repair accounting but would not prevent over-budget work from already being staged/recorded. The reservation must be acquired after the resource and view are known, but before `ahead::take()` / `readable()`, and must be rolled back on every early continue/refusal path.
+  - `texture::title_span(resource, first)` provides a pre-upload logical upper bound for the selected mip range. For placed/partially mapped textures, the reservation must be reconciled against mapped bytes and the final `Staging.read` count. Table-only and unchanged cases must not consume upload allowance.
+- `crates/victory-gpu/src/texture.rs`
+  - `staged()` returns the actual staging read byte count and mapped-state result, but is currently queried after upload work.
+  - `title_span()` can provide a preflight estimate when the texture layout is supported. Unsupported layouts and partial-mapping semantics need explicit handling rather than silently undercounting.
+- `crates/victory-gpu/src/host.rs`
+  - `submissions()` exposes started and contiguous finished watermarks with Acquire loads. Existing retirement and fence-safe staging changes must remain intact.
+
+### Stage 2A design constraints
+
+A correct filled-texture reservation must:
+1. Be acquired while `hosted()` still owns the resource's `made` lock and before any committed, pooled, or reserved host texture allocation is attempted.
+2. Serialize *global* pending bytes across distinct resources, not just repeated calls for one resource.
+3. Include reservations in `room()`, the explicit texture cap, and local/shared DXGI headroom. For a DXGI admission check, pending bytes must be added to the accounted amount, not merely tested against the existing boolean `room()`.
+4. Use a conservative upper bound for the host allocation. The console `footprint()` is not automatically identical to the host's allocation size after format/layout conversion, mip truncation, pool placement, and tiled allocation.
+5. Keep the reservation live across the optional reserved-resource attempt and its fallback to a normal texture, and across the creation of a depth/UAV twin if that path ever becomes part of filled-texture accounting.
+6. Convert to live accounting only after successful creation. For ordinary textures, reconcile to `host.bytes`; for tiled resources, release the initial reservation when the zero-byte reserved resource is published and let tile backing enter `tiles::given_total()` as it is actually allocated. A pool block's 64-MiB physical allocation and its reusable free ranges must remain distinct from the logical bytes held by one texture.
+7. Roll back on all failures and early returns with an RAII guard. No `unsafe` is needed for the reservation itself.
+
+The unresolved accounting question is the pool path: `pool::texture_room()` describes free bytes in existing 64-MiB blocks, while a new pool block can be committed in addition to the logical resource bytes. A reservation that accounts only `footprint(desc)` can still under-reserve the actual new block commitment. This must be resolved against the exact pool allocation decision before Stage 2A is coded.
+
+### Stage 2B design constraints
+
+- Do not implement a naked CAS on the existing `SPENT` while retaining `FRAME.swap()/SPENT.store(0)`: an older in-flight RAII guard could release into a newer frame.
+- Candidate design: a per-frame budget object held by `Arc`, selected under a short mutex keyed by the monotonically increasing frame number. Each upload reserves bytes with a compare-exchange loop on that frame object's atomic counter. The RAII guard owns the same `Arc`, so rollback affects only its original frame even after the global current-frame object is replaced.
+- Acquire the reservation after resolving the resource/view and after the unchanged/table-only checks, but before `ahead::take()` or `readable()`. Use `title_span()` plus mapped-byte information as the conservative preflight amount; reconcile against the actual `Staging.read` value before committing.
+- Keep early/bake pass semantics: their allowance is additive to bytes already spent at the moment the pass begins. Multiple concurrent early passes must still share the same aggregate atomic counter.
+- Add deterministic tests for concurrent reservations, exact-cap acceptance, one-byte-over rejection, rollback after refusal, partial-upload reconciliation, and frame rollover while an older reservation remains alive.
+
+### Stage 2 verification and unsafe counters
+
+- Target source files read for this audit: `resource.rs`, `draw.rs`, `texture.rs`, `host.rs`; no source code modified in this audit.
+- Rust unsafe audit remains **16 / 260**; no unsafe blocks added or modified.
+- Cargo check/test/clippy: **not run**; GitHub source access cannot execute Cargo.
+- No performance or memory improvement is claimed.
+- Rejected: post-upload CAS as a substitute for pre-admission; console footprint treated as exact host commitment; counting pool logical bytes as physical block bytes; a frame counter reset that can race with old reservation rollback.
+
+Next Stage 2 implementation must first expose or derive the pool's exact physical commitment/reservation behavior. Until then, a partial RAII counter would give false confidence and is not being committed.
