@@ -1853,8 +1853,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
-        if host.filled {
+        let filled = fills(&r.desc);
+        if filled {
             let Some(reservation) = filled_reservation.as_ref() else {
                 tracing::error!(resource = ?this, "filled host texture reached publication without a byte reservation");
                 return None;
@@ -1868,6 +1868,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 );
                 return None;
             }
+        }
+        host.filled = filled;
+        if filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
             // Publish live accounting before releasing the pending reservation.
