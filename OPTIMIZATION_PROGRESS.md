@@ -545,3 +545,31 @@ Structural impact:
 Rejected approach:
 - BTreeSet LRU indexing was replaced because its O(log n) cost would be paid on every cache hit. The VecDeque generation/tick approach better preserves the hot lookup path.
 
+
+
+## Stage 32 follow-up — Staging upload synchronization review (2026-11-30)
+
+Status: **hazard mechanism confirmed in the source ownership model; fix deliberately not applied yet.**
+
+Additional source evidence:
+- `upload_from()` obtains the shared `Arc<Staging>` from the global `STAGING` map and places that same allocation in each list's `PreludeUpload`.
+- `PreludeUpload::finish_refresh()` decides whether to record a new `CopyTextureRegion` after the submission-time CPU refresh.
+- `Staging::refresh_timed()` serializes CPU detiling with `Staging::last`, but that lock is released independently of the GPU queue's completion.
+- `HostList::reset()` correctly waits until all submissions of that list have completed before dropping its deferred work. That protects the staging allocation's lifetime, but it does not prevent a different list from obtaining the same `Arc<Staging>` and refreshing its mapped bytes while a prior list's GPU copy may still read them.
+- Therefore the concern is not a use-after-free. It is a possible write-after-read hazard on the shared upload allocation across different lists/submissions.
+
+Required fix design:
+- Associate each staging allocation with the last GPU submission that recorded a read from it.
+- Before mutating the allocation, either prove that submission has completed or allocate a second version whose backing pool piece remains alive until the prior fence completes.
+- Preserve the existing optimization for unchanged textures: no version allocation or fence wait when no staging bytes are rewritten.
+- Bound per-texture versions by actual in-flight work and retire old versions only after their associated fence completes.
+- Add deterministic tests around the version/fence state machine, plus a runtime stress test that repeatedly updates one texture across overlapping submissions.
+- Do not use `host::moment()` as a submission fence without proving its semantics. It is a frame/use marker in this code, not by itself a GPU-completion proof.
+
+Unsafe-audit inventory:
+- The recursive Git tree contains exactly 260 `.rs` files at branch head `04a67adbf8b3c137b52c27342ad5bd05083447c9`.
+- This count is a file inventory only. It is not a completed unsafe-block inventory or safety audit.
+- The repository connector's source-search endpoint returned no code matches for generic unsafe queries, so it cannot be used as evidence that files are free of unsafe code.
+- Stage 2 remains open until each Rust file is actually scanned and each unsafe block / unsafe impl is reviewed against its ownership, aliasing, lifetime, and FFI invariants.
+
+Verification remains unchanged: no Cargo, Clippy, sanitizer, benchmark, or runtime checks were executed in this source-only session.
