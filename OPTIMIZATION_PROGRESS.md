@@ -449,3 +449,33 @@ Structural impact:
 - No unsafe code added or modified.
 - Verification: test added, not executed locally by explicit user direction.
 
+
+
+## Stage 8 — Host-side mirror metadata cleanup
+
+Status: **implemented; collision and cleanup regression test added; not executed locally.**
+
+File/functions:
+- `crates/victory-gpu/src/texture.rs`
+- `host_written()`
+- `forget()`
+- Added `HOST_WRITTEN_BY_RESOURCE` reverse index and `remove_host_written_at()`.
+
+Commits:
+- Reverse index and O(log n) removal: `ce77fc97ea45f192b4c9dad330627e15dc6c3212`
+- Collision regression test: `9b1bf654023cc9d4ac41ebda3987e5fe763a9fbb`
+- Lock-order/publication race correction: `fd90baa38d96e9d07e372d48e45525050160e6be`
+
+Change:
+- `HOST_WRITTEN_AT` is a BTreeMap keyed by title-memory address. The old `forget()` scanned the entire map with `retain()` for every released texture.
+- Added a reverse resource-to-address HashMap. Resource release now finds its address directly and removes the BTreeMap entry only if that entry still belongs to the same resource. This protects address reuse when a new texture is allocated at an old texture's address.
+- The resource set, reverse index, and address map now use a consistent lock order during publication and removal. This prevents a concurrent `forget()` from removing an entry and then having `host_written()` reinsert stale metadata afterward.
+- Added a regression test proving that forgetting an older resource does not remove a replacement texture that reused the same address.
+
+Structural impact:
+- Resource release changes from O(number of host-written textures) scanning to expected O(1) reverse lookup plus O(log n) BTreeMap removal.
+- Adds one reverse-index entry per host-written resource. This is a small host metadata cost in exchange for cheaper teardown.
+- No direct GPU/GTT or copy-byte change.
+- No unsafe code added or modified.
+- Verification: test added, not executed locally by explicit user direction.
+
