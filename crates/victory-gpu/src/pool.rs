@@ -68,11 +68,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
+fn configured_spare_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_POOL_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(SPARE_KEPT)
+            .min(SPARE_KEPT)
+    })
+}
+
+fn spares_with_limit(memory: Option<[u64; 4]>, keep: bool, limit: usize) -> usize {
+    let wanted = match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
-    }
+    };
+    wanted.min(limit)
+}
+
+fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_with_limit(memory, keep, configured_spare_limit())
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -783,10 +799,14 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares_with_limit(Some([100, 84, 0, 0]), true, SPARE_KEPT), SPARE_KEPT);
+        assert_eq!(spares_with_limit(Some([100, 85, 0, 0]), true, SPARE_KEPT), SPARE);
+        assert_eq!(spares_with_limit(Some([100, 10, 0, 0]), false, SPARE_KEPT), SPARE);
+        assert_eq!(spares_with_limit(None, true, SPARE_KEPT), SPARE);
+        // A small host can cap retained empty 64 MiB blocks even when the
+        // card budget says there is room. Zero is allowed for emergency use.
+        assert_eq!(spares_with_limit(Some([100, 10, 0, 0]), true, 2), 2);
+        assert_eq!(spares_with_limit(Some([100, 10, 0, 0]), true, 0), 0);
     }
 
     #[test]
