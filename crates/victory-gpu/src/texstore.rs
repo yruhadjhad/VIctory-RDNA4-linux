@@ -81,13 +81,14 @@ fn try_reserve_bytes(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
 }
 
 struct JobBudget {
+    counter: &'static AtomicU64,
     bytes: u64,
 }
 
 impl JobBudget {
     fn reserve(bytes: u64) -> Option<Self> {
         if try_reserve_bytes(&JOB_BYTES, bytes, job_bytes_limit()) {
-            Some(Self { bytes })
+            Some(Self { counter: &JOB_BYTES, bytes })
         } else {
             None
         }
@@ -96,7 +97,7 @@ impl JobBudget {
 
 impl Drop for JobBudget {
     fn drop(&mut self) {
-        JOB_BYTES.fetch_sub(self.bytes, Relaxed);
+        self.counter.fetch_sub(self.bytes, Relaxed);
     }
 }
 
@@ -550,11 +551,12 @@ mod tests {
 
     #[test]
     fn job_budget_guard_releases_reserved_bytes_on_drop() {
-        let before = JOB_BYTES.load(Relaxed);
-        let budget = JobBudget::reserve(64).expect("available job budget");
-        assert_eq!(JOB_BYTES.load(Relaxed), before + 64);
+        static TEST_BYTES: AtomicU64 = AtomicU64::new(0);
+        assert!(try_reserve_bytes(&TEST_BYTES, 64, 128));
+        let budget = JobBudget { counter: &TEST_BYTES, bytes: 64 };
+        assert_eq!(TEST_BYTES.load(Relaxed), 64);
         drop(budget);
-        assert_eq!(JOB_BYTES.load(Relaxed), before);
+        assert_eq!(TEST_BYTES.load(Relaxed), 0);
     }
 
     #[test]
