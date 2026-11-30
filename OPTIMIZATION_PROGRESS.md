@@ -1058,3 +1058,65 @@ Changes in `crates/victory-gpu/src/host.rs`:
 - No game stability or performance improvement is claimed until a local build/run confirms it.
 
 Next Stage 3B: account for tile-heap free capacity and in-progress tile mappings; audit per-level allocation, residency pressure, and copy-path budgets. The tile pool currently reports allocated tile bytes separately from 64-MiB heap capacity, and that distinction is not yet integrated into the global card-headroom calculation.
+
+
+## Stage 3B — Tile-pool accounting, residency and copy-path review (2026-11-30)
+
+Status: **tile-pool pending accounting implemented; existing residency and copy-failure protections audited and preserved. Stage 3 complete.**
+
+### Files and functions changed
+
+- `crates/victory-gpu/src/tiles.rs`
+  - Added `PENDING_BYTES`, `PendingTileBytes`, and `TileAllocation`.
+  - `take()` now publishes pending tile bytes before it takes free runs or grows a 64-MiB heap. If allocation exits before mapping is committed, `TileAllocation::drop()` returns the runs and the pending-byte guard rolls back.
+  - `TileAllocation::commit()` increments `STATS[2]` before releasing pending bytes, so the accounted total cannot briefly disappear between “pending” and “given”.
+  - `give_locked()` holds the allocation guard through `UpdateTileMappings` and commits only after the mapping call has been issued. The existing queue order (mapping before the list's copy) and texture lifetime are unchanged.
+  - Added `pending_bytes()`, `pool_room()`, `pool_room_for_pending()`, and the tested `pending_overflow()` / `free_pool_bytes()` accounting helpers.
+  - Updated `status()` to report tile heap capacity, given bytes, free bytes, and pending bytes separately.
+  - Tile heap `CreateHeap` failures now feed `residency::allocation_error()`, applying the existing 500-ms E_OUTOFMEMORY upload cooldown.
+  - Added `free_pool_capacity_excludes_mapped_and_pending_tiles` with boundary and overflow assertions.
+- `crates/victory-gpu/src/resource.rs`
+  - `texture_room_with_pending()` now includes free capacity from both the ordinary texture pool and the tile pool.
+  - It includes pending tile bytes in the explicit filled-texture cap and sweep target. Tile bytes within existing free heap capacity reduce the free-pool term; only pending bytes beyond existing free capacity are added separately while heap growth is pending.
+  - The shared-budget check avoids counting already committed tile heap capacity twice; it adds host reservations and only tile pending overflow.
+  - Existing host allocation reservations remain included in the same admission path.
+
+### Residency and copy-path audit
+
+- `crates/victory-gpu/src/residency.rs` already contains the useful Protonida-style policies; no duplicate module or new thresholds were added:
+  - `GlobalMemoryStatusEx` sampling with a cached commit sample.
+  - One-second pressure refresh and hysteresis over physical and commit headroom.
+  - Limited-host thresholds for systems with 32 GiB RAM or less; the target laptop therefore uses the limited-host path.
+  - 500-ms `E_OUTOFMEMORY` retry cooldown.
+  - Separate admission for a new texture pass and growth of a new staging buffer, while allowing reuse of existing staging-pool ranges.
+  - Soft per-frame prefetch limits under pressure and critical commit pressure.
+- Integration already exists:
+  - `host::sweep()` refreshes residency pressure and trims spare scratch chunks when pressured.
+  - `draw::State::heap_textures()` checks `admit_texture_pass()`, applies `prefetch_limit()`, and preserves due slots when staging is deferred or upload is refused.
+  - `texture::staging()` reuses existing pool ranges first and checks `allow_staging_growth()` before creating a new upload buffer.
+  - `resource::host_texture_as()` and upload-buffer creation already call `allocation_error()`; tile heap growth now does too.
+- `crates/victory-gpu/src/texture/ahead.rs` was reviewed again. The target's worker does not reproduce Protonida's failure bug: `finish(jobs)` runs only after `copy()` succeeds. On failure, it sets the failure latch and retains the worker, command allocator/list/fence, and in-flight jobs in `FAILED_WORKERS`. Preserved unchanged.
+- `crates/victory-gpu/src/pool.rs` remains unchanged. Its 64-MiB texture blocks, free-range accounting, submission-watermark eligibility, and COM resource-reclaim callback were preserved. The staging-piece lifetime remains tied to the final staging Arc; the resting delay is supplementary, not a fence substitute.
+- `crates/victory-gpu/src/texture.rs` remains unchanged in Stage 3. Its per-staging-allocation `last_submission` token plus sole-owner Arc test remains the reuse gate. The host fence changes in Stage 3A make the completed watermark trustworthy before a list can reset and release its staging Arc.
+- Tile writes initiated by the card itself still use the emergency `card_wrote_on()` path even when normal held-level allocation is denied. This is intentional: dropping backing for an already-issued card write would lose data. Do not apply the normal prefetch gate to those writes.
+
+### Stage 3B verification and counters
+
+- Files modified in Stage 3B: `tiles.rs`, `resource.rs`.
+- Test added in Stage 3B: **1** pure pool-accounting test (free capacity, mapped bytes, pending bytes, and overflow).
+- Unsafe blocks added: **0**. Existing `UpdateTileMappings` SAFETY comment was updated to name the guarded allocation's exact range arrays.
+- The tile pending guard contains no raw pointers or unsafe code.
+- Rust unsafe audit remains **16 / 260** files inspected; 244 remain.
+- `cargo check`, `cargo test`, `cargo clippy`: **not run**; no Cargo execution environment or successful CI run is available here.
+- No measured memory, FPS, or stability improvement is claimed until local build and game logs verify it.
+
+### Stage 3 summary
+
+- Per-staging-allocation fence exclusivity: preserved and audited.
+- Submission completion: false-positive completion paths now fail closed.
+- Resource retirement and DirectStorage reuse: preserved.
+- Upload-ahead failure path: preserved; target already quarantines failed jobs and workers.
+- Host RAM pressure and staging growth admission: existing policies audited; tile heap OOM now joins the retry cooldown.
+- Texture-pool and tile-pool free/pending accounting: integrated without raising the 768-MiB texture cap or 1,536-MiB target reserve.
+
+Next: Stage 4 queue backpressure, pool fragmentation/retirement, unified telemetry and the full 260-file Rust/unsafe audit. Current audit count remains 16 / 260; continue by fully reading files, not merely counting keyword matches.
