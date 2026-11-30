@@ -180,6 +180,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
+        LANDED.notify_all();
         return turned_down();
     };
     // Reserve only after the exact staging footprint is known. This second,
@@ -187,6 +188,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     // room in the inexpensive pre-check above.
     if !reserve(staging.read as u64, most) {
         copy.ahead.store(LISTED, Relaxed);
+        LANDED.notify_all();
         return turned_down();
     }
     if super::no_wait() && super::fill_unlocked() {
@@ -194,6 +196,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
+    // Wake a list that saw PENDING before this job was published.
+    LANDED.notify_all();
     Some(Taken::New(job))
 }
 
@@ -205,16 +209,25 @@ pub(crate) fn send(job: &Arc<Job>) {
 
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
-        return;
+pub(crate) fn listed(copy: &HostTexture) -> bool {
+    match copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) {
+        Ok(_) | Err(LISTED) => return false,
+        Err(DONE) => return true,
+        Err(PENDING) => {}
+        Err(_) => return false,
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    // PENDING is published before staging is built. Wait for either the
+    // completed upload or an explicit fallback transition, even if the job
+    // has not yet appeared in ON_THEIR_WAY.
+    while copy.ahead.load(Relaxed) == PENDING && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    // Do not record a competing list upload while the copy queue may still
+    // be writing this texture. A timed-out pending job is left to finish.
+    copy.ahead.load(Relaxed) != LISTED
 }
 
 /// The copy queue and its threads, made on first use.
