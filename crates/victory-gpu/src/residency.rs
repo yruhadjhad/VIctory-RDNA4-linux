@@ -202,7 +202,7 @@ pub(crate) fn critical_commit() -> bool {
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 /// Limited hosts use a smaller ceiling because 64 MiB per frame can still
-/// permit nearly a GiB per second of speculative uploads.
+/// permit nearly 2 GiB per second of speculative uploads at 30 FPS.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     if critical {
         bytes.min(if limited { 2 << 20 } else { 16 << 20 })
