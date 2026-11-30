@@ -102,6 +102,11 @@ struct Adopted {
 }
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
+/// The patched title stores do not take ADOPTED's lock. A mark may have read
+/// the previous length just before a new heap publishes its pointers, so
+/// every new leaked map must be at least as large as every map published
+/// before it. This monotonic capacity makes those racing old indices safe.
+static MAX_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
 /// A placed shader-visible view heap of `count` records at `start`: the
 /// first such is the one whose slots are marked. Whether it is.
@@ -116,14 +121,19 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
+    let capacity = MAX_SLOTS.fetch_max(count, AcqRel).max(count);
     let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
-    // (Never freed: a store of the title's may be marking while the heap
-    // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    // These arrays are intentionally leaked: patched title stores can still
+    // be marking while the heap changes. Keep the published allocation at
+    // least as large as every prior map because a racing store may have read
+    // the previous MARKS.len before the new pointers are published.
+    let slots_full = leak(capacity);
+    let chunks_full = leak(capacity.div_ceil(CHUNK));
+    let slots = &slots_full[..count];
+    let chunks = &chunks_full[..count.div_ceil(CHUNK)];
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
-    MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
-    MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
+    MARKS.slots.store(slots_full.as_ptr().cast_mut(), Release);
+    MARKS.chunks.store(chunks_full.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
