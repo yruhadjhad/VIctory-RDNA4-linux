@@ -798,12 +798,14 @@ pub(crate) fn status() {
     }
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);
+    let pending = pending_bytes();
+    let free = pool_room();
     tracing::info!(
         "textures with levels on demand: {} alive ({} made so far), {} MB of the card given to {} levels in all, \
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
-         the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
-         UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         the pool's heaps {} MB ({} MB given, {} MB free, {} MB pending, {} given back to the card so far); \
+         since the line before: {} calls of UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; \
+         {} uploads left a held level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
         s[0],
         s[4],
         s[2] >> 20,
@@ -811,6 +813,9 @@ pub(crate) fn status() {
         s[1].saturating_sub(s[2]) >> 20,
         s[1] >> 20,
         s[3] >> 20,
+        s[2] >> 20,
+        free >> 20,
+        pending >> 20,
         s[8],
         calls,
         micros,
