@@ -10469,7 +10469,7 @@ impl Host {
         // cannot report the non-local heap. The zero shared budget means
         // "unknown/unavailable" to card_has_room; host commit pressure is
         // independently handled by residency.rs.
-        Some(video_memory_values(&own, shared.as_ref()))
+        Some(Self::video_memory_values(&own, shared.as_ref()))
     }
 
     /// Sample the local and non-local segments independently. A missing
