@@ -13,10 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::new_prefixed(converter, &[], input)
+    }
+
+    /// Identifies a conversion without concatenating a key prefix onto the
+    /// input. The hash is byte-for-byte identical to hashing `prefix` followed
+    /// by `input`, while the converter receives only the original input.
+    pub fn new_prefixed(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
+        h.update(prefix);
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -48,7 +56,18 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_prefixed(converter, &[], input)
+    }
+
+    /// Like get_or_convert, but hashes prefix before input without allocating
+    /// a combined input buffer. The converter receives input alone.
+    pub fn get_or_convert_prefixed(
+        &self,
+        converter: &dyn Converter,
+        prefix: &[u8],
+        input: &[u8],
+    ) -> Result<PathBuf> {
+        let key = CacheKey::new_prefixed(converter, prefix, input);
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
@@ -134,6 +153,26 @@ mod tests {
         let b = cache.get_or_convert(&conv, b"abc").unwrap();
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prefixed_key_matches_a_concatenated_key() {
+        let conv = Upper { version: 7, runs: AtomicUsize::new(0) };
+        let joined = [b"prefix".as_slice(), b"payload"].concat();
+        assert_eq!(
+            CacheKey::new_prefixed(&conv, b"prefix", b"payload"),
+            CacheKey::new(&conv, &joined),
+        );
+    }
+
+    #[test]
+    fn prefixed_conversion_receives_only_the_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper { version: 1, runs: AtomicUsize::new(0) };
+        let path = cache.get_or_convert_prefixed(&conv, b"key-prefix", b"payload").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"PAYLOAD");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
 
