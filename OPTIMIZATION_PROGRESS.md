@@ -752,3 +752,38 @@ Remaining Stage 1 validation:
 - Exercise two real command lists with overlapping GPU submissions and verify that the second list gets a distinct staging allocation while the first fence is pending.
 - Verify the exact list-reset/fence-completion ordering in both normal and `VICTORY_LATE_WAIT=1` paths.
 - Add counters for staging bytes in free, list-owned/recording, in-flight, and retired versions.
+
+
+## Stage 2 — Incremental texture scheduling (continued, partial)
+
+Status: **bounded candidate storage and per-pass upload budgets are present; the CPU timer now includes queue planning; full incremental indexing remains open.**
+
+Workstream counters:
+- Rust files audited: **16 / 260** (244 remain).
+- Texture scheduling: **partial**. Existing candidate storage is bounded to the requested selection (normally 4,096; bake path may request up to 65,536), and the queue's active entries correspond to descriptor slots rather than duplicate speculative jobs.
+- Main queue cardinality: the observed ~35,000 entries are not an unbounded producer queue; they are active descriptor slots in the title heap. The current implementation still traverses the slot map to compute the due census and choose candidates.
+- Unsafe blocks added/modified: **0**.
+
+Files/functions changed:
+- `crates/victory-gpu/src/draw.rs`
+  - Moved the per-pass `began: Instant` timestamp to before `HostHeap::texture_slots_due()`.
+  - The configured `VICTORY_TEXTURE_STAGE_MS` time budget now includes the queue census and candidate-selection work, as well as later texture processing. Previously, the timer began only after the full due scan and optional bake-ahead scan, so expensive scheduling work was invisible to the time cap.
+  - If planning has already consumed the time allowance, the existing loop's first budget check stops further uploads in that pass.
+
+Source findings:
+- `TextureQueue::all_due_and_census()` bounds temporary candidate storage to the selected maximum while still walking the full active-slot BTreeMap to compute exact census values and select newest/oldest candidates.
+- `TextureQueue::in_order()` sorts only the bounded selection.
+- The draw pass already enforces cumulative per-frame staging-byte limits and a per-pass elapsed-time limit; memory pressure further reduces the prefetch byte allowance.
+- Repeatedly holding active slots while the GPU budget is full is intentional: dropping those entries would lose the information needed to retry their currently live descriptor slots. Stale hold metadata is already removed when a slot is rewritten or taken out.
+- The remaining CPU hotspot is the O(number of active queued slots) traversal on each scheduling pass, especially when a large fraction are due. A due-frame index plus incremental census is a candidate for a later stage, but its mutation invariants must cover every queue transition (`written`, `changed`, `later`, `hold`, `room`, `partly`, `recheck`, `done`, and removal) before replacing the current exact scan.
+
+Rejected design:
+- Blindly discard queued slots under memory pressure: rejected because these are live descriptor slots, not duplicate jobs; dropping them can leave an active texture permanently stale. Continue to defer/hold and reduce prefetch admission until a safe, explicit invalidation condition exists.
+
+Commit:
+- Include queue planning in the frame CPU budget: `e2b7377a0b752442c5cdc3559faa9eb5d226dc2b`
+
+Verification:
+- No Cargo command was run; the connected GitHub interface has no build execution environment.
+- No new tests were added for this timer-boundary change. Existing queue ordering/backlog tests remain present but unexecuted.
+- No frame-time or memory improvement is claimed. The change makes the configured cap account for more of the pass; it does not make the O(n) scan itself interruptible.
