@@ -104,6 +104,16 @@ mod spare_tests {
     }
 }
 
+fn return_slot(q: &mut Queue, slot: Slot) {
+    let bounce_bytes = slot.bounce.as_ref().map(|b| b.1);
+    if keep_spare(q.free.len(), bounce_bytes) {
+        q.free.push(slot);
+    } else {
+        STATS[4].fetch_add(1, Relaxed);
+        STATS[5].fetch_add(bounce_bytes.unwrap_or(0), Relaxed);
+    }
+}
+
 fn make_queue(device: &ID3D12Device) -> Option<Queue> {
     // SAFETY: plain object creation.
     let made = unsafe {
@@ -179,7 +189,7 @@ pub(super) unsafe fn send(
         let size = total.next_power_of_two().max(LEAST);
         slot.bounce = None;
         let Some(made) = host.uav_buffer(size) else {
-            q.free.push(slot);
+            return_slot(q, slot);
             STATS[3].fetch_add(1, Relaxed);
             return None;
         };
@@ -207,7 +217,7 @@ pub(super) unsafe fn send(
         Err(e) => {
             // No command list was submitted, so returning this slot is safe.
             tracing::warn!(error = %e, "what goes up to copies in the card's memory could not be recorded: as before");
-            q.free.push(slot);
+            return_slot(q, slot);
             STATS[3].fetch_add(1, Relaxed);
             return None;
         }
@@ -263,13 +273,7 @@ pub(super) unsafe fn send(
 pub(super) fn give_back(slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
-        let bounce_bytes = slot.bounce.as_ref().map(|b| b.1);
-        if keep_spare(q.free.len(), bounce_bytes) {
-            q.free.push(slot);
-        } else {
-            STATS[4].fetch_add(1, Relaxed);
-            STATS[5].fetch_add(bounce_bytes.unwrap_or(0), Relaxed);
-        }
+        return_slot(q, slot);
     }
 }
 
