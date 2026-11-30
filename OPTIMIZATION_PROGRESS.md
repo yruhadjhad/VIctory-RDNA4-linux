@@ -1283,3 +1283,55 @@ CI follow-up: GitHub Actions currently reports **0 runs** for `laptop-860m-30fps
 
 
 Texture unsafe-audit detail: all production and test unsafe sites in `texture.rs` were reviewed against their mapped-buffer, COM-resource, command-list, VirtualQuery/working-set, and test-allocation lifetimes. The ten borrowed COM-pointer `transmute_copy` sites were replaced by the safe typed `resource_ptr()` helper. `Staging` reuse remains gated by sole-Arc ownership plus the completed submission watermark; `Through` metadata is immutable and its shared GPU scratch use is serialized by the drawing queue. Full audit count is now 6 / 260.
+
+
+## Campaign continuation — Stage 1 revalidation and Stage 2 implementation review (2026-11-30)
+
+### Stage 1 — Protonida discovery and source study: revalidated complete
+
+- GitHub repository search resolved the public source to `deynesdev/Protonida`; its clone URL is `https://github.com/deynesdev/Protonida.git`, default branch `main`.
+- Recursive Git tree resolved to source commit `95762a8560cf57ecc4fb03f3e5513851cd79a717`; tree contains 242 Rust files. The target branch tree contains 260 Rust files.
+- Read-only GitHub inspection was used instead of cloning. This kept Protonida outside the target repository and did not create any files in the release tree. A local scratch clone was unnecessary for source inspection and is not available through this connected GitHub-only workspace.
+- Local `git remote -v`, sibling-directory inspection, and local environment/config inspection remain **not accessible here**. The Protonida URL was already recorded in the prior repository-comparison context, so no URL or access token was required.
+- Source paths revalidated against the Protonida recursive tree: `crates/victory-gpu/src/{residency,resource,pool,texture,draw,upload,fence,host,texstore,tiles,descriptor,shadow}.rs`, `crates/victory-gpu/src/texture/ahead.rs`, `crates/victory-gpu/src/host/upq.rs`, and `crates/victory-gpu/src/host/send.rs`. The detailed function/data-structure notes and port/reject decisions remain in the preceding “Stage 1 supplement — Protonida source study” section.
+- Additional comparison confirmation: Protonida's renderer-side `draw.rs` still uses load/check followed by a later increment for its per-frame staging budget. The target's `FrameUploadBudget::reserve()` uses a CAS loop and an RAII `FrameUploadReservation`, so the target implementation is the stronger design and should not be replaced with Protonida's version.
+- No source code was changed in Protonida. No local clone, build, or test was performed.
+
+### Stage 2 — Two-part admission: implementation review
+
+The target branch already contains both requested mechanisms. This pass re-read their current call paths rather than reapplying duplicate changes.
+
+**2A — Filled-texture host-copy admission**
+- File: `crates/victory-gpu/src/resource.rs`.
+- `reserve_filled_texture()` atomically adds estimated bytes to `RESERVED_FILLED_TEXTURE_BYTES` with `compare_exchange_weak`, checking the combined live + pending + tile accounting before the reservation succeeds.
+- `FilledTextureReservation` is the RAII rollback guard. It is acquired in `host_texture_as()` before the D3D12 resource-creation path, carried through `hosted()`, checked against `HostTexture::bytes`, and dropped only after live `KINDS` accounting is published. All early returns release the pending reservation by Drop.
+- The admission path uses the normalized D3D12 resource description and `GetResourceAllocationInfo`; an invalid/zero estimate defers creation. The post-creation actual-byte check rejects and drops an allocation larger than its reservation.
+- No budget environment variable was increased. The configured 768 MiB texture-copy cap and 1536 MiB target reserve were left unchanged.
+
+**2B — Per-frame upload admission**
+- File: `crates/victory-gpu/src/draw.rs`.
+- `FrameUploadBudget::reserve()` uses a CAS loop to reserve the preflight byte estimate before staging or recording copy work. `FrameUploadReservation::drop()` rolls back abandoned work; `commit(actual)` reconciles the actual uploaded byte count and records any estimate overrun.
+- `frame_upload_budget()` keeps reservations attached to their frame's Arc, so a late recording thread cannot roll the global frame counter backward or debit a newer frame.
+- Tests present in source cover concurrent admission at the byte limit, rollback, commit, and frame replacement isolation.
+- Important bound: if actual bytes exceed the preflight estimate, the extra is accounted after recording and can exceed the configured frame limit for that frame. This is explicitly telemetry-visible as an overrun; correctness therefore depends on `title_span()` remaining a conservative upper bound. Keep this as a Stage 5 generated test/review item rather than pretending the post-hoc correction can retroactively prevent work already recorded.
+
+### Stage 2 review counters and verification
+
+- Target branch recursive tree: **260 / 260 Rust files exist**.
+- Fully completed file-level unsafe/lifetime sign-offs remain **6 / 260**. Focused inspection of `resource.rs` and `draw.rs` is not counted as full-file sign-off; their remaining raw-pointer, COM lifetime, and FFI boundaries need a complete semantic pass.
+- Current source scan found 94 lines containing the token `unsafe` in `resource.rs` and 46 in `draw.rs`. These are line counts, not distinct unsafe-block counts; they include comments, tests, and unsafe trait implementations.
+- New unsafe operations in this continuation: **0**. No unsafe block or unsafe trait implementation was added.
+- `cargo check --workspace --all-targets`, `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`: **not run**. The GitHub connection exposes source and commit operations, not a local Cargo runner. The current branch commit has no reported status checks, and the checked-in workflow only runs on pull requests or pushes to `main` / `a-publier`; it does not run for this branch's ordinary pushes.
+- No runtime, FPS, memory, or stability improvement is claimed from this source review.
+
+### Rejected / deferred in this continuation
+
+- Re-cloning Protonida into the target checkout: rejected; the remote read-only inspection already supplies the source and avoids polluting the working tree.
+- Copying Protonida's `SPENT.load()` then `fetch_add()` upload-budget pattern: rejected; target CAS admission is stronger.
+- Replacing target's fence-token staging lease with Protonida's Arc-only lifetime policy: rejected; target's per-allocation submission watermark is the stricter guard.
+- Raising texture or target budgets: rejected; no evidence justifies changing either limit.
+- Treating the frame-budget overrun counter as a hard cap: rejected; it is post-record accounting, not an admission barrier.
+
+### Next execution stage
+
+Continue Stage 3/4 review from the current branch state: finish semantic sign-off for `resource.rs` and `draw.rs`, inspect the completed-submission watermark and staging-map lock scope as one combined invariant, then proceed through `host.rs`, `shadow.rs`, and the remaining 254 Rust files. Preserve the conservative audit count until every file's unsafe and ownership paths have been reviewed.
