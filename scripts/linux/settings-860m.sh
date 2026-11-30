@@ -24,6 +24,8 @@
 # appears to have room, which is not appropriate for a shared-memory APU.
 : "${VICTORY_POOL_SPARES:=2}"
 : "${VICTORY_RIPE_BLOCKS:=2}"
+# Keep a small idle prelude cache; active command lists are unaffected.
+: "${VICTORY_PRELUDES_KEPT:=32}"
 
 # Limit duplicated host copies of title-filled textures. This is not a cap on
 # the title's own allocations, but it bounds one additional source of growth.
