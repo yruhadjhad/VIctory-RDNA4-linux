@@ -1273,10 +1273,13 @@ Status: **targeted unsafe reduction implemented; broad 260-file audit remains in
 - `crates/victory-gpu/src/pool.rs`
   - Focused review of all unsafe sites: mapped staging pointer arithmetic and zeroing are bounded by the exclusively allocated `Piece`; the custom COM `Reclaim` object uses a static three-entry IUnknown vtable and atomic refcount; the texture's private-data interface holds the reclaim object until resource destruction; on `SetPrivateDataInterface` failure the object is deliberately forgotten so the piece is never reused under a possibly live texture; placed-resource creation uses a live heap and uniquely reserved range.
   - Existing range coalescing, submission watermark, and resting delay remain unchanged.
-- Unsafe audit count: **5 / 260** files have completed file-level unsafe/lifetime sign-off (`host/upq.rs`, `host/send.rs`, `texstore.rs`, `upload.rs`, `pool.rs`). The initial keyword inventory remains 16 / 260. `texture.rs`, `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs` still require full file-level sign-off.
+- Unsafe audit count: **6 / 260** files have completed file-level unsafe/lifetime sign-off (`host/upq.rs`, `host/send.rs`, `texstore.rs`, `upload.rs`, `pool.rs`, `texture.rs`). The initial keyword inventory remains 16 / 260. `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs` still require full file-level sign-off.
 - The target's `.github/workflows/ci.yml` runs Clippy (default and all-features), default tests, and diagnostics tests on pull requests; push triggers are only `main` and `a-publier`. It has no `workflow_dispatch` trigger. I did not open a pull request or push to a release branch just to trigger CI. No build/test result is claimed.
 
 Next: continue the semantic unsafe audit file by file, starting with `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs`; then review Stage 4 changes against the local Windows cross-build and game logs.
 
 
 CI follow-up: GitHub Actions currently reports **0 runs** for `laptop-860m-30fps-memory`. The workflow is configured for pull requests and pushes to `main` / `a-publier`, not pushes to this working branch. No pull request was opened. Local Cargo commands remain unexecuted.
+
+
+Texture unsafe-audit detail: all production and test unsafe sites in `texture.rs` were reviewed against their mapped-buffer, COM-resource, command-list, VirtualQuery/working-set, and test-allocation lifetimes. The ten borrowed COM-pointer `transmute_copy` sites were replaced by the safe typed `resource_ptr()` helper. `Staging` reuse remains gated by sole-Arc ownership plus the completed submission watermark; `Through` metadata is immutable and its shared GPU scratch use is serialized by the drawing queue. Full audit count is now 6 / 260.
