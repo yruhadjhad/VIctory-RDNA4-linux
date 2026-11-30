@@ -317,3 +317,32 @@ Findings and behavior:
 
 The high-risk source review and the defensive FFI patch above are committed, but Stage 2 remains **in progress**. The audit has not yet covered all unsafe blocks in all 260 Rust files. The line-count inventory above is partial. No blanket claim of unsafe soundness is made.
 
+
+
+### Stage 2 unsafe audit finding — descriptor mark-map replacement race
+
+Status: **one concrete out-of-bounds race fixed; broader audit remains in progress.**
+
+File/functions:
+- `crates/victory-gpu/src/port_descriptors.rs`
+- `adopt_now()`, `mark()`, `mark_slot()`, `mark_range()`, `let_go()`
+- Added `MAX_SLOTS` and `map_capacity()`.
+
+Finding:
+- Patched title stores do not take `ADOPTED`'s RwLock. A marking thread can load the previous nonzero `MARKS.len`, then race with `let_go()` and a subsequent `adopt_now()` that publishes smaller slot/chunk arrays.
+- Because the pointer arrays were replaced with arrays sized only for the new heap, a stale slot index derived from the old length could be applied to a smaller new array. The arrays were intentionally leaked, so this was not a use-after-free, but it could still be an out-of-bounds raw-pointer write.
+- New maps now have monotonically nondecreasing capacity. `MAX_SLOTS.fetch_max` ensures the new slot and chunk arrays are at least as large as every previously published map. The current `Adopted` slices still expose only the active heap's actual count.
+- The arrays remain leaked intentionally because patched title stores may still be marking during heap replacement. This bounds pointer validity at the cost of retaining the largest-ever map allocation, not every map's active memory.
+- Added a regression test for non-shrinking capacity.
+
+Commits:
+- Safety fix: `07556e11774ebce139308e77351d66e42372e34f`
+- Initial test addition: `4a92dfbeaf38d28d0f04747b38baeef82bcab859`
+- Test-module placement correction: `76c5eb8d84d270776bfcc7b5c93b0543ce6330e1`
+- Test placement correction: `a3233a1bd15166ad3cc1bbcf6bb60dfe3c4a833c`
+
+Residual:
+- The monotonic capacity proves the raced index remains within the allocated arrays, but the separate atomic fields (`start`, `len`, `slots`, `chunks`) do not form one coherent snapshot. A race can still mark an incorrect slot in the replacement heap; the existing page-based fallback is intended to recover missed marks. This semantic race needs a versioned publication design if profiling/correctness tests show it matters.
+- No unsafe blocks were added. The pointer writes in `mark()` and `mark_slot()` now have a stronger allocation-bound invariant.
+- Verification: unit test added, not executed locally by explicit user direction.
+
