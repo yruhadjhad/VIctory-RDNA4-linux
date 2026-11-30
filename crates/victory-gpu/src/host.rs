@@ -581,6 +581,25 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// D3D12 returns UINT64_MAX from GetCompletedValue when the device is removed;
+/// that sentinel is not a completed fence, despite being numerically largest.
+fn fence_completed(expected: u64, completed: u64) -> bool {
+    completed != u64::MAX && completed >= expected
+}
+
+#[cfg(test)]
+mod fence_completion_tests {
+    use super::fence_completed;
+
+    #[test]
+    fn fence_watermark_rejects_incomplete_and_device_removed_values() {
+        assert!(!fence_completed(10, 9));
+        assert!(fence_completed(10, 10));
+        assert!(fence_completed(10, 12));
+        assert!(!fence_completed(10, u64::MAX));
+    }
+}
+
 /// A submission begun, as a test's list in the air stands for one (tests).
 #[cfg(test)]
 pub(crate) fn test_begin_submission() -> u64 {
@@ -3845,8 +3864,13 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
+                // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    fail(format_args!(
+                        "host GPU device removed while landing submissions sent ahead (VICTORY_RELAY=1)"
+                    ));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3873,14 +3897,21 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                // SAFETY: the host-owned fence and this thread's live event.
+                if let Err(e) = unsafe { host.fence.SetEventOnCompletion(target, event) } {
+                    fail(format_args!("could not wait for submission fence {target} in relay ({e})"));
+                }
+                // SAFETY: event is owned by this relay thread.
+                let wait_result = unsafe { WaitForSingleObject(event, INFINITE) };
+                if wait_result != 0 {
+                    fail(format_args!("waiting for submission fence {target} in relay failed ({wait_result:#x})"));
+                }
+                // SAFETY: a plain query of the host-owned fence.
+                let completed = unsafe { host.fence.GetCompletedValue() };
+                if !fence_completed(target, completed) {
+                    fail(format_args!(
+                        "relay wait returned before fence {target} completed (completed {completed})"
+                    ));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -5792,21 +5823,29 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                // SAFETY: the host-owned fence and event, under the submission
+                // lock; submitted is the last value signalled for these flights.
+                if let Err(e) = unsafe { self.fence.SetEventOnCompletion(*submitted, self.event) } {
+                    fail(format_args!("could not wait for {flights} submissions sent ahead ({e})"));
                 }
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                // SAFETY: the event is owned by this Host.
+                let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
+                if wait_result != 0 {
+                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({wait_result:#x})"));
+                }
+                // SAFETY: a plain query of the host-owned fence.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if !fence_completed(*submitted, completed) {
+                    fail(format_args!(
+                        "submission wait returned before fence {} completed (completed {completed})",
+                        *submitted
+                    ));
+                }
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -6281,28 +6320,39 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
-            // SAFETY: closed lists; the fence and event are ours.
-            unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
+            // SAFETY: the command lists are closed and owned by this submission.
+            unsafe { self.queue.ExecuteCommandLists(group) };
+            self.card_sent();
+            // SAFETY: the queue, fence, and event are host-owned; submitted is
+            // the next monotonically increasing fence value for this queue.
+            let waited = unsafe {
+                self.queue
                     .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp);
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                }
+                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event))
+            };
+            if let Err(e) = waited {
+                fail(format_args!("host submission fence {} could not be signalled or waited for ({e})", *submitted));
             }
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::sent(sending, *submitted, stamp);
+            working(false);
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(*submitted));
+            // SAFETY: the event is owned by this Host.
+            let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
+            if wait_result != 0 {
+                fail(format_args!("waiting for host submission fence {} failed ({wait_result:#x})", *submitted));
+            }
+            // SAFETY: a plain query of the host-owned fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if !fence_completed(*submitted, completed) {
+                fail(format_args!(
+                    "host submission wait returned before fence {} completed (completed {completed})",
+                    *submitted
+                ));
+            }
+            stood(started);
+            working(true);
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
