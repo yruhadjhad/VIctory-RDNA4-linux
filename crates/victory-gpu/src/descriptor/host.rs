@@ -6504,7 +6504,8 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(!q.held.contains_key(&7));
         let second = q.slots[&7].write;
         q.hold(7, second, 100);
-        assert!(q.done(7, second), "completion removes the queued slot");
+        q.done(7, second);
+        assert!(!q.slots.contains_key(&7), "completion removes the queued slot");
         assert!(!q.held.contains_key(&7));
         assert!(q.slots.is_empty());
     }
