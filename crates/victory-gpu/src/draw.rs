@@ -578,6 +578,11 @@ pub(crate) struct State {
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// Primitive topology last sent to this host command list.
+    host_topology: Option<u32>,
+    /// Root-constant payloads last sent, graphics and compute respectively.
+    /// Entries are keyed by root parameter; their Vec capacity is reused.
+    root_constants: [Vec<(u32, Vec<u32>)>; 2],
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// whether a topology was set, the render target and depth handles, the
@@ -1064,6 +1069,38 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Returns true when root constants differ from the values last recorded
+/// on this host command list. Capacity is retained across updates.
+fn root_constants_changed(cache: &mut Vec<(u32, Vec<u32>)>, param: u32, values: &[u32]) -> bool {
+    if let Some((_, previous)) = cache.iter_mut().find(|(slot, _)| *slot == param) {
+        if previous.as_slice() == values {
+            return false;
+        }
+        previous.clear();
+        previous.extend_from_slice(values);
+        return true;
+    }
+    cache.push((param, values.to_vec()));
+    true
+}
+
+#[cfg(test)]
+mod root_state_tests {
+    use super::root_constants_changed;
+
+    #[test]
+    fn root_constants_only_change_when_the_payload_changes() {
+        let mut cache = Vec::new();
+        assert!(root_constants_changed(&mut cache, 3, &[1, 2, 3]));
+        assert!(!root_constants_changed(&mut cache, 3, &[1, 2, 3]));
+        assert!(root_constants_changed(&mut cache, 3, &[1, 2, 4]));
+        assert!(root_constants_changed(&mut cache, 5, &[1, 2, 4]));
+        assert!(!root_constants_changed(&mut cache, 5, &[1, 2, 4]));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].1, [1, 2, 4]);
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1247,11 +1284,15 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.host_topology = Some(host);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1262,6 +1303,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_constants[1].clear();
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
     }
@@ -1412,12 +1454,18 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if self.viewports == viewports {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.scissors == rects {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if scissor_test() {
@@ -1437,17 +1485,28 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
+        let next = factor.copied();
+        if self.blend == next {
+            return;
+        }
+        self.blend = next;
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
+        let next = [min, max];
+        if self.depth_bounds == Some(next) {
+            return;
+        }
+        self.depth_bounds = Some(next);
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -1466,6 +1525,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_constants = [Vec::new(), Vec::new()];
+        self.host_topology = None;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -1822,6 +1883,7 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            self.root_constants[usize::from(compute)].clear();
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1908,12 +1970,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if root_constants_changed(&mut self.root_constants[usize::from(compute)], param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
