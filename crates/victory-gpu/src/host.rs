@@ -3904,7 +3904,7 @@ fn relay_worker() {
                 // SAFETY: event is owned by this relay thread.
                 let wait_result = unsafe { WaitForSingleObject(event, INFINITE) };
                 if wait_result.0 != 0 {
-                    fail(format_args!("waiting for submission fence {target} in relay failed ({wait_result.0:#x})"));
+                    fail(format_args!("waiting for submission fence {target} in relay failed ({:#x})", wait_result.0));
                 }
                 // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { host.fence.GetCompletedValue() };
