@@ -25,6 +25,9 @@
 : "${VICTORY_POOL_SPARES:=2}"
 # Keep a small idle command-prelude cache; active lists are unaffected.
 : "${VICTORY_PRELUDES_KEPT:=32}"
+# Retire Win32/D3D12 resources only after their last fence and two full frames.
+: "${VICTORY_BURY_FRAMES:=2}"
+: "${VICTORY_BURY_LAG:=0}"
 
 # Reserve CPU capacity for the renderer and Wine/VKD3D submission threads.
 # Override with VICTORY_DSTORAGE_WORKERS=... when measuring other values.
