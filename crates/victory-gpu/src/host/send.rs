@@ -88,17 +88,19 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         // pointer is borrowed by CreateComputePipelineState.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: windows::core::Interface::as_raw(&root).cast(),
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: code.as_ptr().cast(),
                         BytecodeLength: code.len(),
                     },
                     ..Default::default()
-                })
-                .ok()?;
+                };
+            let made = host.device.CreateComputePipelineState(&desc);
+            // SAFETY: release the temporary COM reference stored in this
+            // ManuallyDrop union field after the API has copied its pointer.
+            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+            let pso: ID3D12PipelineState = made.ok()?;
             name(&pso, || "victory: changed words sent to the card".into());
             Some(Pass { root, pso })
         }
