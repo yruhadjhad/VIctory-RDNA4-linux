@@ -83,9 +83,8 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code buffer lives through both creation calls; the
-        // root signature COM wrapper remains alive while its raw interface
-        // pointer is borrowed by CreateComputePipelineState.
+        // SAFETY: the code buffer and root signature remain alive through
+        // pipeline creation; the descriptor owns a temporary COM reference.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
             let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
