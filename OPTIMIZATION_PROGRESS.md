@@ -509,3 +509,39 @@ Candidate resolution:
 - Add a stress test that repeatedly updates the same texture across overlapping submissions and verifies that no staging allocation is reused before its fence.
 - Do not introduce raw-pointer mutation or a new unsafe fast path until the ownership model is explicit.
 
+
+
+## Stage 33 — Texture-store LRU eviction complexity
+
+Status: **implemented with an amortized O(1) access queue and bounded stale-entry compaction; tests extended; not executed locally.**
+
+File/functions:
+- `crates/victory-gpu/src/texstore.rs`
+- `Kept::get()`
+- `Kept::insert()`
+- `Kept::evict_oldest()`
+- Added `Kept::compact_lru()`
+
+Commits:
+- Initial ordered LRU index: `a8a0e287fcc631208361a62b774483679c53f771`
+- LRU consistency assertions: `23a21d1c5a1c445242ce1d25766648ad49194fe4`
+- Final constant-time access queue: `3dbc9c258f5d12edc4327e3e2fa7e94896c1280c`
+
+Change:
+- The previous eviction path found the least-recently-used blob with `HashMap::iter().min_by_key()`, scanning the whole cache for every eviction.
+- A BTreeSet experiment made eviction logarithmic but also added O(log n) index maintenance to every cache hit. That approach was rejected because hits are more frequent than evictions.
+- The final implementation uses an append-only `VecDeque<(tick, blob)>`. Cache hits update the HashMap and append one record in O(1). Eviction skips stale records until it finds the current tick for the oldest live blob.
+- The queue is compacted only when it exceeds `4 * live_entries + 1024`, removing stale records while preserving tick order. This bounds stale metadata growth.
+- Existing least-recently-used tests now assert that the queue and live map remain consistent after access, eviction, and trim.
+
+Structural impact:
+- Cache-hit LRU bookkeeping returns to O(1) amortized rather than O(log n).
+- Eviction no longer scans the entire HashMap; it is O(1) amortized across stale records.
+- Periodic compaction can perform an O(n) pass, but only after the stale queue crosses its bounded threshold.
+- No GPU/GTT/copy-byte impact.
+- No unsafe code added or modified.
+- Verification: tests extended, not executed locally by explicit user direction.
+
+Rejected approach:
+- BTreeSet LRU indexing was replaced because its O(log n) cost would be paid on every cache hit. The VecDeque generation/tick approach better preserves the hot lookup path.
+
