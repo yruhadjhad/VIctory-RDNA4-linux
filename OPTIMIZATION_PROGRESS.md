@@ -346,3 +346,75 @@ Residual:
 - No unsafe blocks were added. The pointer writes in `mark()` and `mark_slot()` now have a stronger allocation-bound invariant.
 - Verification: unit test added, not executed locally by explicit user direction.
 
+
+
+## Stage 3 — Integrated GPU architecture model (partial)
+
+Status: **architecture telemetry and segment-query behavior improved; allocation placement accounting still needs full audit.**
+
+Files/functions:
+- `crates/victory-gpu/src/host.rs`
+- `create()`: query `D3D12_FEATURE_DATA_ARCHITECTURE1` and log whether the host reports UMA, cache-coherent UMA, and isolated MMU.
+- `Host::query_video_memory_groups()`: continue querying both DXGI local and non-local segments under Proton.
+- `Host::video_memory()`: preserve a valid local budget if the non-local query is unavailable.
+
+Commits:
+- Architecture telemetry and initial UMA query handling: `62324200bece9f7d144c777002979f826896c049`
+- Correction retaining Proton non-local heap reporting: `c41dcaa0adb98b6df9844c7b227a1a069ff3d3a5`
+- Local-budget fallback when non-local query fails: `f6ba1c62a413ae6581a073ad1a3ffb7b9f53137f`
+- Helper qualification correction: `1fb99cca4746f8eb175954475e75026b6e0633b0`
+
+Important design correction:
+- Native Windows documentation describes non-local DXGI memory as zero on UMA. However, this runtime runs through Proton, whose DXGI implementation can map Vulkan heaps into local/non-local groups according to Vulkan heap flags. Therefore, **do not skip the non-local query merely because D3D12 reports UMA**. A host-visible GTT heap may be exposed as non-local by the Proton stack.
+- The initial attempt to replace the non-local segment with zero was reverted. The runtime now logs D3D12 UMA architecture while retaining both segment queries.
+- If the non-local query fails, the local segment remains available for admission. The absent non-local segment is represented as zero/unknown to the current admission helper; the independent host commit/residency pressure checks remain important.
+
+References consulted:
+- Microsoft DXGI memory-segment semantics: `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` and `NON_LOCAL`.
+- DXVK `QueryVideoMemoryInfo` implementation groups Vulkan heaps according to `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`, relevant to Proton's DXGI behavior.
+
+Structural impact:
+- Avoids discarding a valid local budget solely because the non-local query failed.
+- Adds architecture telemetry needed to interpret UMA and GTT behavior.
+- No measured GPU/GTT or frame-time impact.
+- No unsafe code added or modified.
+- Tests: no new architecture test; existing memory-query helper tests are recorded below.
+
+## Stage 4 — Dynamic budget tracking and admission cache (partial)
+
+Status: **monotonic cache publication fixed; budget-change notifications and global allocation coverage remain open.**
+
+File/functions:
+- `crates/victory-gpu/src/host.rs`
+  - `Host::video_memory()` now requires the local segment but can retain it if non-local information is unavailable.
+  - Existing `sample_video_memory()` continues polling both segments and logging large budget changes.
+- `crates/victory-gpu/src/resource.rs`
+  - Added `cached_bucket()`.
+  - `video_memory_percent()` and `room_lately()` use compare-exchange publication instead of unconditional stores.
+
+Commits:
+- Optional non-local query handling and test: `f6ba1c62a413ae6581a073ad1a3ffb7b9f53137f`
+- Monotonic cache helper and regression test: `de982878994bb3c2250c229b193bd5be7c7aeb68`
+- Unused import cleanup: `dfd0077119b92717358086a6b8141f7c6f973011`
+
+Finding:
+- Concurrent threads could calculate answers for different 100 ms buckets, then a slower older query could overwrite the newer cache value using `store()`. The cache now publishes with CAS and refuses to regress to an older bucket.
+- This reduces stale admission decisions caused by query completion order. It does not make the DXGI budget itself stable; the OS can still change it dynamically.
+- Existing admission checks remain focused on selected runtime texture/copy allocations. They do not yet cover every title resource allocation or every Vulkan/GTT mapping.
+- No measured GPU/GTT/copy impact. Structural reduction in stale-cache windows only.
+- No unsafe code added or modified.
+- Added a regression test for older-bucket publication; not executed locally by explicit user direction.
+
+### Rejected approach
+
+- **Do not ignore DXGI non-local usage on UMA under Proton.** Native Windows guidance alone is insufficient for the Proton stack; DXVK may expose non-device-local Vulkan heaps through the non-local segment. The attempted shortcut was reverted in commit `c41dcaa0adb98b6df9844c7b227a1a069ff3d3a5`.
+
+### Remaining Stage 3/4 work
+
+- Trace heap/resource memory placement for DEFAULT, UPLOAD, READBACK, custom L0/L1 pools, placed resources, and committed resources.
+- Determine how the installed Proton/DXVK version maps the Radeon 860M's Vulkan memory heaps to DXGI local/non-local segments.
+- Add allocation-kind accounting without double-counting resources already included in DXGI CurrentUsage.
+- Consider budget-change notification events if supported by the adapter, while retaining periodic polling as fallback.
+- Extend pressure admission to every runtime-owned allocation class where deferral/eviction is semantically safe; do not reject title-required resources without a defined fallback.
+- Keep host physical-memory/commit pressure separate from DXGI segment budgets and AMDGPU GTT capacity.
+
