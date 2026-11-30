@@ -1373,3 +1373,23 @@ Status: **existing target implementation re-reviewed; no new code change in this
 - `cargo check`, `cargo test`, and `cargo clippy`: **not run**; the connected GitHub source interface cannot execute Cargo locally, and the branch has no CI status checks.
 
 Next: complete full-file unsafe/lifetime sign-off for `resource.rs`, `draw.rs`, `host.rs`, and `shadow.rs`, then continue the 260-file inventory. Separately, run the focused staging/fence tests and the full Windows workspace CI from a real checkout before treating the implementation as runtime-validated.
+
+
+## Windows cross-build follow-up — compile blockers from user run (2026-11-30)
+
+Status: **four targeted source fixes committed; rerun required.**
+
+The user installed/selected the intended `x86_64-pc-windows-gnu` target and supplied a Windows-target build output. The target compiled far enough to expose these source/test issues:
+
+- `victory-shader/src/emit/mod.rs`: one test-only `HostShader` initializer omitted the newly required `half_views` field. Added `half_views: Vec::new()`.
+- `victory-gpu/src/host.rs`: a unit test called `video_memory_values()` as a free function, but the helper is an associated function on `Host`. Qualified both test calls as `super::Host::video_memory_values(...)`.
+- `victory-gpu/src/resource.rs`: allocation-info tests passed integer zero for the COM `This` pointer. Replaced those test arguments with `std::ptr::null()`; no production ABI or allocation behavior changed.
+- `victory-loader/src/crash.rs`: removed an unused `Ordering` import reported by the same build.
+
+Commits on `laptop-860m-30fps-memory` (sequential commits):
+- `99bbe31726e57efb09911704db39b4407b8d2f93` — shader test initializer.
+- `1b9c117d2b5a71319bd6acf24c480849470765ca` — host helper test calls.
+- `ad0cbc3a67713150568f40d7749cb4a3edb82caa` — allocation-info test pointers.
+- `80d50681b984c9245154defe0742a472902d5654` — unused import.
+
+Verification: the supplied compiler output is the pre-fix evidence. These commits have **not** been compiled or tested by the GitHub interface. Await a fresh Windows-target `cargo check` / test build before declaring these blockers resolved. No runtime or performance claim is made.
