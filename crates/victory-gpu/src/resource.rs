@@ -2138,6 +2138,26 @@ fn reserve_filled_texture(
 }
 
 #[cfg(windows)]
+pub(crate) fn admission_line() {
+    let live = filled_texture_bytes();
+    let pending_host = RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire);
+    let pending_tiles = crate::tiles::pending_bytes();
+    let total = filled_texture_bytes_with_reservations();
+    let cap = texture_budget_bytes();
+    tracing::info!(
+        live_mib = live >> 20,
+        pending_host_mib = pending_host >> 20,
+        pending_tile_mib = pending_tiles >> 20,
+        accounted_mib = total >> 20,
+        explicit_cap_mib = cap.unwrap_or(0) >> 20,
+        explicit_cap_enabled = cap.is_some(),
+        texture_pool_free_mib = crate::pool::texture_room() >> 20,
+        tile_pool_free_mib = crate::tiles::pool_room() >> 20,
+        "texture and tile allocation admission"
+    );
+}
+
+#[cfg(windows)]
 fn filled_texture_bytes_with_reservations() -> u64 {
     filled_texture_bytes()
         .saturating_add(RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire))
