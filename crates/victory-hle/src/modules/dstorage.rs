@@ -1131,13 +1131,16 @@ impl Lanes {
 
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
+        // The title's capacity is a useful hint, but do not let a large or
+        // malformed value force a large up-front allocation per queue.
+        let reserve = usize::from(capacity).min(64);
         Lane {
             class: priority.clamp(-1, 1).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
-            unsubmitted: Vec::new(),
-            reads: VecDeque::new(),
-            statuses: VecDeque::new(),
+            unsubmitted: Vec::with_capacity(reserve),
+            reads: VecDeque::with_capacity(reserve),
+            statuses: VecDeque::with_capacity(reserve),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
