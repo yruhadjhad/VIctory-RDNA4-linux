@@ -269,6 +269,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<TileAllocation> {
             let mut made: Option<ID3D12Heap> = None;
             // SAFETY: plain creation; the out pointer is ours.
             if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
