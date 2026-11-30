@@ -800,3 +800,5 @@ Status: **source fix committed; local compilation still required.**
 - Commit: `b018c7e7f02b93790b1368b56077d3fdf70e5fe0`.
 
 - Launch helper hardening: `scripts/linux/build-run-860m.sh` now invokes both `build-xwin.sh` and `run.sh` through `bash`, so a missing executable bit on either helper cannot block the workflow. Commit: `0ca081732f2d93a387f58035d9d03bef0c1f03a1`.
+
+- Follow-up correction: the first repair commit left one escaped separator immediately before the channel declaration, so the compiler still saw that declaration inside the preceding comment. This was caught by the user's next local build. The remaining separator before `let (send, receive)` is now a real newline; the enqueue comment in `keep` is also confirmed as two physical lines. Source inspection confirms the declaration, receiver loop, sender field, and `try_send(job)` are now separate Rust statements. Commit: `e5f33af1370d5ea8024f9498ab17652187fddbbf`. This correction has not yet been compiled locally.
