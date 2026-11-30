@@ -666,8 +666,12 @@ impl FrameUploadBudget {
     ) -> Option<FrameUploadReservation> {
         let mut spent = self.spent.load(Ordering::Acquire);
         loop {
-            let next = spent.checked_add(bytes)?;
+            let Some(next) = spent.checked_add(bytes) else {
+                UPLOAD_BUDGET_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
             if next > limit {
+                UPLOAD_BUDGET_REJECTED.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             match self.spent.compare_exchange_weak(
@@ -707,6 +711,7 @@ impl FrameUploadReservation {
         } else if exceeded {
             // The upload has already been recorded; account for the full work
             // even if a future estimate needs to be made more conservative.
+            UPLOAD_BUDGET_OVERRUN_BYTES.fetch_add(actual - self.bytes, Ordering::Relaxed);
             self.budget
                 .spent
                 .fetch_add(actual - self.bytes, Ordering::AcqRel);
@@ -726,6 +731,30 @@ impl Drop for FrameUploadReservation {
 
 static FRAME_UPLOAD_BUDGET: std::sync::Mutex<Option<std::sync::Arc<FrameUploadBudget>>> =
     std::sync::Mutex::new(None);
+static UPLOAD_BUDGET_REJECTED: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_BUDGET_OVERRUN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Per-frame admission telemetry, called from the host's periodic line.
+pub(crate) fn upload_budget_line() {
+    let current = FRAME_UPLOAD_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (frame, spent) = current
+        .as_ref()
+        .map(|budget| (budget.frame, budget.spent.load(Ordering::Acquire)))
+        .unwrap_or((0, 0));
+    let rejected = UPLOAD_BUDGET_REJECTED.swap(0, Ordering::Relaxed);
+    let overrun = UPLOAD_BUDGET_OVERRUN_BYTES.swap(0, Ordering::Relaxed);
+    if spent > 0 || rejected > 0 || overrun > 0 {
+        tracing::info!(
+            frame,
+            spent_mib = spent >> 20,
+            rejected_reservations = rejected,
+            overrun_mib = overrun >> 20,
+            "texture staging frame-budget admission"
+        );
+    }
+}
 
 /// Get the shared counter for this frame. Older recording threads cannot
 /// roll the global frame backwards; their reservations stay attached to the
