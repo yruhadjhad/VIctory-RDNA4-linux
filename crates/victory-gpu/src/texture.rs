@@ -749,7 +749,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
+    if ahead::listed(&copy) {
+        // The copy queue has completed this upload, or still owns the
+        // pending upload. Do not record a competing graphics-list copy.
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
