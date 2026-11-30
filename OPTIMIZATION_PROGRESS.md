@@ -694,3 +694,61 @@ Generated follow-up stages:
 - Stage 2B — Incremental census counters for total, due, looked-at, and partially mapped slots; retain periodic reconciliation to detect counter drift.
 - Stage 2C — Pressure-aware stale candidate validation by slot write-generation; discard only superseded work, never current descriptor state.
 - Stage 2D — Explicit per-frame scheduling work budget (candidate inspections and/or elapsed CPU budget) with fair continuation across frames; preserve priority and prevent starvation.
+
+
+## Stage 1 — Fence-safe staging reuse (implementation checkpoint)
+
+Status: **fence-token gating added; source-level exclusivity strengthened; runtime verification pending.**
+
+Workstream counters at this commit:
+- Rust files audited: **16 / 260** (244 remain). This stage did not count additional files as audited.
+- GPU allocation/residency model: **partial**; no budget thresholds raised.
+- Incremental texture scheduling: **partial**; no changes in this stage.
+- Fence-safe staging reuse: **implemented at the staging-version reuse boundary; requires local verification and runtime stress.**
+- Pool fragmentation/retirement: **partial / open**.
+- Copy paths: **partial / open**.
+- Telemetry/stress: **partial / open**.
+- Unsafe additions: **0**. No unsafe block was introduced or modified in this stage.
+
+Files/functions changed:
+- `crates/victory-gpu/src/texture.rs`
+  - Added `Staging::last_submission: AtomicU64`, recording the greatest submission fence value whose prelude reads that staging allocation.
+  - `PreludeUpload::record()` publishes the submission token with `fetch_max(..., Release)` before recording `CopyTextureRegion`.
+  - `staging_is_exclusive()` now requires BOTH sole table ownership and `completed_submission >= last_submission`. A staging allocation therefore cannot be reused just because a list reference was unexpectedly released before its fence completed.
+  - `staging()` reads the completed watermark from `host::submissions()` with Acquire ordering and allocates a separate staging version whenever either exclusivity condition is not met.
+  - Added a fence-watermark boundary test and a concurrent two-owner lease test. The concurrency test models two lists holding separate versions; it does not instantiate a real D3D12 device or submit actual GPU work.
+- `crates/victory-gpu/src/host.rs`
+  - `HostList::prelude()` now receives the already-reserved `this_submission` token from `Host::submit()`.
+  - Passes that exact token to every `PreludeUpload::record()`.
+
+Fence/lifetime invariants:
+1. The staging table is the sole owner before an allocation can be selected for in-place refresh.
+2. A list's deferred `PreludeUpload` retains an `Arc<Staging>` from recording through list reset; list reset is documented to occur only after its host fence completes.
+3. The prelude stores its monotonic submission token before recording any GPU read of the staging bytes.
+4. Reuse requires both `Arc::strong_count == 1` and the global contiguous completed-submission watermark to be at least the staging allocation's last-use token.
+5. A new version is allocated rather than mutating the old bytes when either ownership or fence completion is uncertain.
+6. Unchanged staging data still avoids a new version when the table is sole owner and the previous fence has completed. No unconditional per-frame fence wait was added.
+
+Rejected designs:
+- A CPU mutex around `Staging::refresh_timed()` alone: rejected because it serializes CPU writers but does not wait for a GPU read to complete.
+- An arbitrary frame delay or larger staging pool: rejected because neither proves completion of the command that reads a slice.
+- A global wait before every texture refresh: rejected for this stage because the existing per-list ownership plus per-allocation fence token provides a narrower reuse gate; a global wait would unnecessarily serialize unrelated resources.
+
+Verification:
+- Source-level call-site inspection completed for `Host::submit()`, `HostList::prelude()`, and `PreludeUpload::record()`.
+- `cargo check --workspace --all-targets`: **not run**; the connected repository interface does not expose a checked-out build environment.
+- `cargo test --workspace`: **not run** for the same reason. The new tests are committed but unexecuted.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **not run** for the same reason.
+- No D3D12/VKD3D runtime stress test or FPS/RAM measurement was run. No performance improvement is claimed.
+
+Commits:
+- Staging fence token and exclusive reuse gate: `5e3c03b1e714c6526900703a7956585d84bfe714`
+- Submission token threaded into the prelude: `5a69f360be4daf40b2b557bb711f68c7ff9bb692`
+- Concurrent lease regression test: `e4f86044147951aa9985ca57094f6a168f8f9e2d`
+- Test cleanup: `be6a1fb3c578126600d17f2b11542d3caf01a1c1`
+
+Remaining Stage 1 validation:
+- Build and run the Windows-targeted unit tests.
+- Exercise two real command lists with overlapping GPU submissions and verify that the second list gets a distinct staging allocation while the first fence is pending.
+- Verify the exact list-reset/fence-completion ordering in both normal and `VICTORY_LATE_WAIT=1` paths.
+- Add counters for staging bytes in free, list-owned/recording, in-flight, and retired versions.
