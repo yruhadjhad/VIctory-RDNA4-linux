@@ -5834,7 +5834,7 @@ impl Host {
                 // SAFETY: the event is owned by this Host.
                 let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
                 if wait_result.0 != 0 {
-                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({wait_result.0:#x})"));
+                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({:#x})", wait_result.0));
                 }
                 // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { self.fence.GetCompletedValue() };
@@ -6341,7 +6341,7 @@ impl Host {
             // SAFETY: the event is owned by this Host.
             let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
             if wait_result.0 != 0 {
-                fail(format_args!("waiting for host submission fence {} failed ({wait_result.0:#x})", *submitted));
+                fail(format_args!("waiting for host submission fence {} failed ({:#x})", *submitted, wait_result.0));
             }
             // SAFETY: a plain query of the host-owned fence.
             let completed = unsafe { self.fence.GetCompletedValue() };
