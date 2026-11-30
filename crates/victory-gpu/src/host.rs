@@ -1319,13 +1319,13 @@ mod tests {
             CurrentUsage: 1024,
             ..Default::default()
         };
-        assert_eq!(video_memory_values(&local, None), [4096, 1024, 0, 0]);
+        assert_eq!(super::Host::video_memory_values(&local, None), [4096, 1024, 0, 0]);
         let shared = DXGI_QUERY_VIDEO_MEMORY_INFO {
             Budget: 8192,
             CurrentUsage: 2048,
             ..Default::default()
         };
-        assert_eq!(video_memory_values(&local, Some(&shared)), [4096, 1024, 8192, 2048]);
+        assert_eq!(super::Host::video_memory_values(&local, Some(&shared)), [4096, 1024, 8192, 2048]);
     }
 
     #[test]
