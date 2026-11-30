@@ -1992,9 +1992,9 @@ fn card_has_room_with_pending(
             .saturating_add(target_room)
             .saturating_add(pending_local_bytes);
         let local_has_room = accounted < budget / 100 * ceiling;
-        // DXGI shared usage already includes the full committed tile heaps,
-        // including their free ranges. Only uncommitted host reservations are
-        // added here; tile pending bytes are accounted through the local pool.
+        // DXGI shared usage already includes committed tile heaps and their
+        // free ranges. Add host reservations and only tile bytes beyond the
+        // current free capacity, which may still be waiting on heap growth.
         let shared_has_room = shared_budget == 0
             || shared_used.saturating_add(pending_shared_bytes) < shared_budget / 100 * ceiling;
         local_has_room && shared_has_room
