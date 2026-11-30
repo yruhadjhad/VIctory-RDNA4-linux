@@ -134,10 +134,12 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
-// SAFETY: the staging mapping is written only at submission, under
-// `last`'s lock; the title memory is only read.
+// SAFETY: the mapped buffer moves with Staging and outlives its data
+// pointer. The staging lease is granted only to the sole Arc owner after the
+// last submission completes; the title-memory source is only read.
 unsafe impl Send for Staging {}
-// Borrowed COM pointer; the owning Arc or host list retains the buffer.
+// SAFETY: the map may share an Arc, but staging_is_exclusive prevents a second
+// writer while any list owns it, and the last mutex serializes refresh state.
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
@@ -158,9 +160,11 @@ struct Through {
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
-// SAFETY: a device-local buffer only lists record copies with.
+// SAFETY: the D3D12 resource is a free-threaded COM object and immutable
+// footprint metadata moves with it.
 unsafe impl Send for Through {}
-// Borrowed COM pointer; the owning Arc or host list retains the buffer.
+// SAFETY: footprint metadata is immutable after construction; GPU access to
+// the shared scratch buffer is serialized by the host's single drawing queue.
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
