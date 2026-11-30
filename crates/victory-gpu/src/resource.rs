@@ -1891,12 +1891,19 @@ fn card_has_room(
     target_room: u64,
     percent: u64,
 ) -> Option<bool> {
-    memory.map(|[budget, used, ..]| {
+    memory.map(|[budget, used, shared_budget, shared_used]| {
+        let ceiling = percent.clamp(50, 97);
         let accounted = used
             .saturating_sub(pool_room)
             .saturating_add(buffer_room)
             .saturating_add(target_room);
-        accounted < budget / 100 * percent.clamp(50, 97)
+        let local_has_room = accounted < budget / 100 * ceiling;
+        // On unified-memory APUs, DXGI also reports a separate non-local
+        // budget. Do not let texture uploads continue into that segment's
+        // final 10% merely because the local segment still has room.
+        let shared_has_room =
+            shared_budget == 0 || shared_used < shared_budget / 100 * ceiling;
+        local_has_room && shared_has_room
     })
 }
 
@@ -4967,6 +4974,18 @@ float4 lit() : SV_Target { return 1.0; }
         // Reusable pool memory is credited rather than counted twice.
         assert_eq!(
             card_has_room(memory, 512 * MIB, 256 * MIB, GIB, 90),
+            Some(true)
+        );
+        // The non-local segment is independently guarded on unified-memory
+        // adapters, even when local memory still has ample room.
+        let shared_pressure = Some([4 * GIB, 2 * GIB, 2 * GIB, 1850 * MIB]);
+        assert_eq!(
+            card_has_room(shared_pressure, 0, 0, 0, 90),
+            Some(false)
+        );
+        // A driver that reports no shared budget leaves that check disabled.
+        assert_eq!(
+            card_has_room(Some([4 * GIB, 2 * GIB, 0, 0]), 0, 0, GIB, 90),
             Some(true)
         );
         // Missing telemetry is handled by the caller's explicit-cap fallback.
