@@ -2601,6 +2601,10 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
+        // The pass budget includes queue traversal and scheduling, not only
+        // the texture uploads selected after the census. A large descriptor
+        // backlog must not silently sit outside the configured CPU time cap.
+        let began = std::time::Instant::now();
         let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
@@ -2685,7 +2689,6 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
