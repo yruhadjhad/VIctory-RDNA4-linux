@@ -787,3 +787,15 @@ Verification:
 - No Cargo command was run; the connected GitHub interface has no build execution environment.
 - No new tests were added for this timer-boundary change. Existing queue ordering/backlog tests remain present but unexecuted.
 - No frame-time or memory improvement is claimed. The change makes the configured cap account for more of the pass; it does not make the O(n) scan itself interruptible.
+
+## Build blocker repair — texture-store comments
+
+Status: **source fix committed; local compilation still required.**
+
+- The diagnostic build at commit `12ed0fe` reported unresolved `receive` and `send` names in `crates/victory-gpu/src/texstore.rs`, plus an unused `job`.
+- Root cause: two line comments contained literal backslash-`n` sequences instead of physical newlines. The comments therefore swallowed the `sync_channel` declaration and the `try_send(job)` statement.
+- Replaced only those escaped comment separators with real newlines. The bounded `sync_channel::<Job>(2)`, worker receive loop, and non-blocking `try_send(job)` behavior remain unchanged.
+- No Rust logic or unsafe code changed. No memory budget changed.
+- Verification: source patch committed, but `cargo check`, `cargo test`, `cargo clippy`, and runtime testing remain **not run**. The next required step is the user's local diagnostic build.
+- Commit: `b018c7e7f02b93790b1368b56077d3fdf70e5fe0`.
+
