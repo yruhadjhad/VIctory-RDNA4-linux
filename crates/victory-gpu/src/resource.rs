@@ -1847,12 +1847,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
-        if base > 0 {
-            HELD[0].fetch_add(1, Relaxed);
-            HELD[1].fetch_add(host.bytes, Relaxed);
-            HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
-        }
         let filled = fills(&r.desc);
         if filled {
             let Some(reservation) = filled_reservation.as_ref() else {
@@ -1868,6 +1862,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 );
                 return None;
             }
+        }
+        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        if base > 0 {
+            HELD[0].fetch_add(1, Relaxed);
+            HELD[1].fetch_add(host.bytes, Relaxed);
+            HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = filled;
         if filled {
