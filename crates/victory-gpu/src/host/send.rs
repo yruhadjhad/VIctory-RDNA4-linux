@@ -113,7 +113,10 @@ pub(super) struct Memory {
     size: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
+// SAFETY: the resource is a free-threaded COM object and its persistent
+// mapping remains valid while the resource is owned. Memory has one Rust
+// owner; CPU writes are partitioned into disjoint ranges before submission,
+// and the mapped pointer is not dereferenced after it returns to SPARE.
 unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
