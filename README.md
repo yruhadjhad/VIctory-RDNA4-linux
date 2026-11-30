@@ -1,4 +1,4 @@
-# VIctory on RDNA 4 under Linux
+# VIctory on Linux, Windows and RDNA hardware
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox
 Series title on a PC from files the user supplies. This fork runs it **on Linux under Wine/Proton, on
@@ -40,6 +40,33 @@ this frame rate it flickers while moving, so it is off for now.
 
 Known to be wrong: ~330 draws a frame are dropped (the ray-tracing builder is off), so indoor light is
 an approximation; loading the world takes over 40 s, and memory grows with play time.
+
+## Additional target: Ryzen AI 7 350 / Radeon 860M
+
+The Linux-first low-memory profile also targets this 16 GiB UMA laptop:
+
+| Part | Setup |
+|---|---|
+| CPU | AMD Ryzen AI 7 350 (8 cores / 16 threads, Zen 5 / Zen 5c) |
+| GPU | AMD Radeon 860M integrated graphics (RDNA 3.5, GFX1150) |
+| Memory | 16 GiB system memory shared by Fedora, the CPU, Wine and the GPU |
+| OS | Fedora KDE Plasma on Wayland |
+| Runtime | UMU-Proton / Wine + VKD3D-Proton + Mesa RADV |
+| Build | Rust MSVC target via cargo-xwin (`x86_64-pc-windows-msvc`) |
+
+This is an optimization target, **not a completed performance benchmark**. The RX 9070 XT
+measurements above must not be treated as expected 860M performance. The 860M profile
+is in [`scripts/linux/settings-860m.sh`](scripts/linux/settings-860m.sh); it limits
+speculative texture work, retained staging/pool memory, DirectStorage worker count and
+idle command-prelude retention. A stable 30 FPS and a 6–8 GiB resident-memory ceiling
+remain goals to validate on the laptop.
+
+The same Win32 executable remains the intended runtime on native Windows and under
+Wine/Proton on Linux. Linux-specific launch and memory policies are kept in the Linux
+scripts/profile; shared Rust code continues to target Windows MSVC.
+
+The separate Windows desktop validation target is a Ryzen 7 7800X3D, 32 GiB DDR5 and
+Radeon RX 7900 XT. It is not represented as tested by the measurements above.
 
 ## How to run it on Linux
 
