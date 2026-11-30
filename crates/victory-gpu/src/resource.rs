@@ -1312,8 +1312,18 @@ fn video_memory_percent() -> u64 {
         .and_then(|h| h.video_memory())
         .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
         .unwrap_or(0);
-    LAST.store((tenth << 8) | pct, Relaxed);
-    pct
+    let value = (tenth << 8) | pct;
+    let mut seen = last;
+    loop {
+        // A slower concurrent query must not overwrite a newer time bucket.
+        if seen >> 8 >= tenth {
+            return seen & 0xff;
+        }
+        match LAST.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
+            Ok(_) => return pct,
+            Err(actual) => seen = actual,
+        }
+    }
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
@@ -2006,8 +2016,19 @@ pub(crate) fn room_lately() -> bool {
         return last & 1 != 0;
     }
     let room = room(crate::host::host().and_then(|h| h.video_memory()));
-    LAST.store((tenth << 1) | u64::from(room), Relaxed);
-    room
+    let value = (tenth << 1) | u64::from(room);
+    let mut seen = last;
+    loop {
+        // A slower concurrent budget query must not publish an older answer
+        // over a newer tenth-second bucket.
+        if seen >> 1 >= tenth {
+            return seen & 1 != 0;
+        }
+        match LAST.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
+            Ok(_) => return room,
+            Err(actual) => seen = actual,
+        }
+    }
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
