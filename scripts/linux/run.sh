@@ -11,6 +11,7 @@
 #                  (Wine bug 60868): with the stock one, loading and the frame are about twice as slow here.
 #   WINEPREFIX     a Proton/Wine prefix [$HOME/Games/victory-prefix]
 #   SETTINGS=0     skip settings.sh
+   GAMESCOPE=0     run without Gamescope (keeps the same Wine and graphics environment)
 #   GAMESCOPE_W/H  the size the game renders at [1600x900]
 #   GAMESCOPE_MODE windowed (a normal, movable window) | borderless | fullscreen [windowed]
 #   GAMESCOPE_OUT_W/H  the window or screen size [the render size]; e.g. 2560x1440 with fullscreen
@@ -34,7 +35,9 @@ WINE_BIN="$PROTON_DIR/files/bin/wine"
 [ -f "$VICTORY_DIR/victory.exe" ] || { echo "No victory.exe in $VICTORY_DIR (set VICTORY_DIR)" >&2; exit 1; }
 [ -f "$TITLE_EXE" ] || { echo "No title executable at $TITLE_EXE (set TITLE_EXE)" >&2; exit 1; }
 [ -f "$VICTORY_DIR/d3dcompiler_47.dll" ] || echo "Warning: no d3dcompiler_47.dll beside victory.exe; indirect draws will be dropped" >&2
-command -v gamescope >/dev/null || { echo "gamescope not found" >&2; exit 1; }
+if [ "${GAMESCOPE:-1}" != 0 ]; then
+    command -v gamescope >/dev/null || { echo "gamescope not found" >&2; exit 1; }
+fi
 
 if [ "${SETTINGS:-1}" = 1 ]; then
     SETTINGS_FILE="${VICTORY_SETTINGS_FILE:-$here/settings.sh}"
@@ -78,6 +81,11 @@ esac
 
 cd "$VICTORY_DIR"
 echo "[run] Proton: $PROTON_DIR"
-echo "[run] gamescope $GAMESCOPE_MODE: ${gs[*]}"
-exec gamescope "${gs[@]}" -- \
-    "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console series-x "$@"
+if [ "${GAMESCOPE:-1}" = 0 ]; then
+    echo "[run] Gamescope disabled; launching with the same Proton Wine environment"
+    exec "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console series-x "$@"
+else
+    echo "[run] gamescope $GAMESCOPE_MODE: ${gs[*]}"
+    exec gamescope "${gs[@]}" -- \
+        "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console series-x "$@"
+fi
