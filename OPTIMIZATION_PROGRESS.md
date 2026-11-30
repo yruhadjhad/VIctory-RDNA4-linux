@@ -1166,3 +1166,91 @@ Status: **targeted queue and retention work implemented; source review complete 
 Rejected: unbounded retention of large copy-queue bounce buffers; returning a slot after an executed-but-unfenced copy; ignoring CPU fallback wait errors; tightening the async-submit queue depth without frame-time evidence; replacing first-fit with best-fit absent fragmentation measurements.
 
 Next Stage 4B: unified memory/upload/tile telemetry and continue the semantic `unsafe` audit beyond the initial 16-file inventory. Keep the full audit count conservative.
+
+
+## Stage 1 supplement — Protonida source study (2026-11-30)
+
+**Repository inspected:** [deynesdev/Protonida](https://github.com/deynesdev/Protonida), public `main`, commit `95762a8560cf57ecc4fb03f3e5513851cd79a717`.
+
+The URL was already present in the preceding repository comparison, and the public GitHub API was accessible without a token. I inspected the source remotely through GitHub; no local clone was made and the main release tree was not touched. The local machine's Git remotes, sibling directories, and local environment files are not exposed in this GitHub-only workspace, so those could not be checked.
+
+### Protonida files read and design map
+
+- `crates/victory-gpu/src/residency.rs`
+  - `MemoryStatus`, `Pressure`, `limited_host_ram()`, `refresh()`, `admit_texture_pass()`, `allow_staging_growth()`, `prefetch_limit()`, `allocation_error()`, `upload_refused()`, `has_upload_reserve()`, and `has_growth_reserve()`.
+  - Uses cached `GlobalMemoryStatusEx` sampling, physical/commit headroom, hysteresis, E_OUTOFMEMORY cooldown, separate pass/staging admission, and pressure-dependent prefetch limits.
+  - Target already has the same policy family. Its 860M profile is more conservative at the physical/commit thresholds and upload limits; no threshold relaxation was ported.
+- `crates/victory-gpu/src/resource.rs`
+  - Read the title-memory allocator path: `AllocRoutine`, `FreeRoutine`, `PageMapper`, `ManyPageMapper`, `Memory`, resource attributes, and the resource/hosted admission paths.
+  - This allocator adapts the title's allocator/page-mapping contract. It is not a drop-in replacement for the D3D12 host texture allocator. Target already contains the same allocator family; the useful missing piece was concurrent host-texture admission, addressed in Stage 2A with an RAII byte reservation.
+  - Protonida's `hosted()` path does not reserve pending host-copy bytes globally before allocation; the target's reservation is stronger.
+- `crates/victory-gpu/src/pool.rs`
+  - Read `Ranges::take/give`, `Block`, `Ripe`, `Pool::take_ripe`, pool growth, and retirement.
+  - Uses ordered free ranges with adjacent-range coalescing, submission started/finished watermarks, bounded spare blocks, and a 500-ms retry delay after failed block growth.
+  - Target already has the same core range/coalescing, retirement, and growth-cooldown design. First-fit was retained; no best-fit scan was introduced without fragmentation evidence.
+- `crates/victory-gpu/src/texture.rs`
+  - Read `Staging`, the `STAGING` map, `staging()`, staged-memory lookup, and prelude upload recording.
+  - Protonida relies on `Arc<Staging>` ownership and list retention to keep a staging piece alive. The target additionally tracks `last_submission` per staging allocation and requires both sole Arc ownership and a completed-submission watermark before reuse. The target's stronger fence gate was preserved, not replaced.
+- `crates/victory-gpu/src/draw.rs`
+  - Read `heap_textures()`, `SPENT`, `FRAME`, stage-time and byte-budget checks, prefetch selection, and staging deferral.
+  - Protonida uses a check-then-add pattern (`SPENT.load()`, work, then `fetch_add()`), so concurrent recording threads can all pass the same budget check. The target's Stage 2B compare-exchange reservation is stronger and was retained.
+- `crates/victory-gpu/src/upload.rs`
+  - Read `Arena`, `Upload`, block reservation/release, `VirtualAlloc2`, write-watch, and pointer lifetime.
+  - The target file is materially identical. The 4-MiB arena / 64-KiB block design and address window are already present. `list.rs` retains each `Upload` until the list's submission has completed and reset; no port needed.
+- `crates/victory-gpu/src/fence.rs`
+  - Read the title-facing `Fence` shim, value tracking, waiter list, set/signal/completed handling, and event completion.
+  - This is the title API fence shim, not the host D3D12 submission-fence completion mechanism. It was not transplanted into host retirement.
+- `crates/victory-gpu/src/host.rs`
+  - Read submission counters, `Host::submit`, settle/retire paths, and the relay/fence completion paths.
+  - Protonida contains fail-open completion paths: failed waits/event registration can still allow the completed watermark to advance. Target Stage 3A was hardened to fail closed and validate the actual completed fence value.
+- `crates/victory-gpu/src/host/upq.rs`
+  - Read `Queue`, `Slot`, copy-list recording/execution, queue signalling, drawing-queue wait, and slot return.
+  - The source has the same executed-but-unfenced and ignored CPU-fallback-wait failure hazards that were fixed in target Stage 4A.
+- `crates/victory-gpu/src/texstore.rs`
+  - Read `Store`, `Job`, cache worker, detile/write path, and memory retention.
+  - Protonida uses an unbounded `mpsc::channel` and copies full texture payloads into queued jobs. Target already had a two-entry `sync_channel`; Stage 4B adds a byte reservation covering queued and in-flight source plus detiled output.
+- `crates/victory-gpu/src/tiles.rs`
+  - Read tile heap allocation, free-run selection/return, mapping, and status reporting.
+  - No pending-tile byte accounting exists in the inspected Protonida path. Target Stage 3B adds pending allocation accounting and exposes free/pending bytes.
+- `crates/victory-gpu/src/host/send.rs`
+  - Read mapped shadow-send memory, CPU copy ranges, compute pipeline setup, and retirement reuse.
+  - The target already had this design; Stage 4A narrows retained memory on limited-host-RAM systems and replaces a COM-pointer transmute with a borrowed interface pointer.
+- `crates/victory-gpu/src/texture/ahead.rs`, `crates/victory-gpu/src/host/send.rs`, and the relevant renderer/descriptor call paths were cross-checked against target queue ownership and lifetime rules.
+
+### Porting decisions from the comparison
+
+1. **Already present in target:** memory-pressure sampling/admission, 500-ms failed-growth retry, coalescing pool ranges, 64-KiB/4-MiB upload arenas, upload-ahead byte/job limits, staging pool reuse, and submission-aware pool retirement.
+2. **Target is already stronger:** per-staging-allocation submission token plus sole-owner Arc gate; fail-closed host fence completion; atomic per-frame upload reservations.
+3. **Ported or strengthened in target during this campaign:** host texture reservation/rollback; tile-pool pending accounting; tile heap OOM cooldown; upload-queue fence fail-closed handling; limited-host spare-pool caps; texture-store queued/in-flight byte reservations.
+4. **Rejected:** Protonida's title-memory allocator as a wholesale replacement (different contract); its lower pressure thresholds (unsafe for a 16-GiB shared-memory APU); its staging reuse policy in place of the target's stronger fence token; its unbounded texture-store channel; and its check-then-add upload budget.
+
+## Stage 4B — Unified admission telemetry and byte-bounded texture-store work (2026-11-30)
+
+Status: **implemented; local build/test verification pending.**
+
+### Files and functions changed
+
+- `crates/victory-gpu/src/texstore.rs`
+  - Added `JOB_BYTES`, `JOB_BYTES_LIMIT_LIMITED` (256 MiB), `JOB_BYTES_LIMIT_NORMAL` (512 MiB), `try_reserve_bytes()`, and RAII `JobBudget`.
+  - The reservation is acquired before `tiled.to_vec()` and accounts for both the queued source copy and detiled worker output. On the target's limited-host path, total queued plus in-flight store work is capped at 256 MiB, so a large texture is skipped rather than creating multiple full-size retained copies.
+  - The guard travels with `Job` through `kept()` and remains alive until the worker finishes its cache write. Queue-full, duplicate, detile-error, worker-exit, and early-return paths release it by drop.
+  - Added byte/job skip telemetry and current in-flight budget telemetry to `line()`.
+  - Added `texture_store_job_byte_reservations_are_atomic_and_bounded` and `job_budget_guard_releases_reserved_bytes_on_drop`.
+- `crates/victory-gpu/src/resource.rs`
+  - Added `admission_line()`, reporting live filled bytes, pending host reservations, pending tile bytes, combined accounted bytes, explicit cap, texture-pool free bytes, and tile-pool free bytes.
+- `crates/victory-gpu/src/draw.rs`
+  - Added `upload_budget_line()`; rejected atomic reservations and actual-over-estimate bytes are counted and logged with the current frame's accounted bytes.
+- `crates/victory-gpu/src/host.rs`
+  - The periodic diagnostics line now emits tile-pool, resource-admission, and frame-upload-budget telemetry together.
+
+### Audit counters
+
+- Repository tree on the target branch confirms **260 Rust files**.
+- Initial unsafe keyword inventory remains **16 / 260**; that is an inventory scan, not a semantic sign-off.
+- Full file-level semantic unsafe/lifetime reviews completed so far: **4 / 260** (`host/upq.rs`, `host/send.rs`, `texstore.rs`, `upload.rs`). Additional focused reviews of `host.rs`, `resource.rs`, `draw.rs`, `pool.rs`, `tiles.rs`, `texture.rs`, `texture/ahead.rs`, `queue/behind.rs`, `shadow.rs`, and `list.rs` are not counted as complete files yet.
+- New unsafe operations in Stage 4B: **0**. The upload-buffer Map path now rejects a null mapping before exposing the pointer; the compute PSO setup uses `Interface::as_raw().cast()` instead of `transmute_copy`.
+- Stage 4A's single new unsafe fence query remains documented next to `GetCompletedValue()`.
+- Tests added in Stage 4B: **2**. The concurrency test uses a local atomic; the RAII rollback test uses a dedicated static counter to avoid interference with unrelated tests.
+- `cargo check`, `cargo test`, and `cargo clippy`: **not run**. No local Cargo execution environment or successful CI result is available here.
+
+Next: continue Stage 4C by auditing the remaining Rust files and unsafe blocks, then review the pool and queue changes against local compile/test output before moving to extra stages.
