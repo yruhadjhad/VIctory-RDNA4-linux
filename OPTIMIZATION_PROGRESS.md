@@ -1335,3 +1335,41 @@ The target branch already contains both requested mechanisms. This pass re-read 
 ### Next execution stage
 
 Continue Stage 3/4 review from the current branch state: finish semantic sign-off for `resource.rs` and `draw.rs`, inspect the completed-submission watermark and staging-map lock scope as one combined invariant, then proceed through `host.rs`, `shadow.rs`, and the remaining 254 Rust files. Preserve the conservative audit count until every file's unsafe and ownership paths have been reviewed.
+
+
+## Stage 3 — Fence-safe staging and submission watermark review (2026-11-30)
+
+Status: **existing target implementation re-reviewed; no new code change in this pass.**
+
+### Files and exact paths reviewed
+
+- `crates/victory-gpu/src/texture.rs`
+  - `staging()` holds the global `STAGING` mutex while checking/reusing the map entry. A reuse requires matching resource serial and mip range, `Arc::strong_count() == 1`, and the stored `last_submission` no newer than the completed-submission watermark.
+  - `PreludeUpload::record()` publishes the exact submission value with `last_submission.fetch_max(submission, Ordering::Release)` before recording any `CopyTextureRegion` that reads the staging allocation.
+  - The list retains the `Staging` Arc through deferred ownership until the list has completed and reset. Thus the Arc lease covers both concurrent CPU recording and GPU in-flight use; the submission token is an independent backstop.
+  - `let_go_idle()` only removes map-only staging entries after the idle time/frame policy; any list-held Arc keeps the allocation alive. `unstage()` removes only the map's reference and does not invalidate list-held owners.
+- `crates/victory-gpu/src/host.rs`
+  - `submissions()` reads the monotonic `STARTED` and `FINISHED` counters with Acquire ordering.
+  - Submission completion is published only on the normal waited path or after ordered relay landing; the relay path processes flights in order before publishing the last landed submission. The D3D12 queue is ordered, so the completed value is a contiguous watermark, not merely an arbitrary maximum of independent queues.
+  - `fence_completed()` rejects the D3D12 device-removed sentinel `u64::MAX`; the Stage 3A fail-closed handling prevents failed waits/event registration from being treated as completed work.
+- `crates/victory-gpu/src/list.rs` and `crates/victory-gpu/src/host.rs`
+  - List-owned staging references remain attached until the list's completion/reset lifecycle. No early release or reuse path was found in this focused pass.
+
+### Lock/lifetime reasoning
+
+- `staging()` takes the staging-map lock before cloning or replacing an entry. A concurrent caller cannot acquire a new map-derived Arc between the sole-owner count and the decision while that lock is held.
+- An already-existing list/recording owner is reflected in the Arc count and blocks reuse.
+- The fence token is stored before the GPU copy is recorded, so a partially recorded or subsequently submitted list cannot expose a staging buffer to a new writer without first publishing its submission value.
+- The host completed watermark advances after the relevant queue fence has completed and (with relay) after ordered landing work. A failed wait is not a successful completion.
+- The `STAGING` lock is not held while `host_tiled()` is queried; that lookup is intentionally performed first to avoid inversion with resource teardown/sweep lock order.
+
+### Findings and decisions
+
+- No new fence or staging race was established by this review. The target's dual gate (Arc exclusivity + completed submission token) is stronger than Protonida's list-retention-only design.
+- Preserve the current staging design. Do not replace it with an Arc-only check, a time-based delay, or a larger staging ring without profiling evidence.
+- The tests in `texture.rs` exercise exact fence boundaries, a list-held Arc, and concurrent readers of the exclusivity predicate. They are model tests, not a substitute for a live D3D12 stress run.
+- New unsafe blocks or unsafe trait implementations: **0**.
+- File-level unsafe/lifetime sign-off count remains **6 / 260**. This was a focused cross-file synchronization review, not a complete semantic audit of every unsafe site in `host.rs`, `texture.rs`, or `list.rs`.
+- `cargo check`, `cargo test`, and `cargo clippy`: **not run**; the connected GitHub source interface cannot execute Cargo locally, and the branch has no CI status checks.
+
+Next: complete full-file unsafe/lifetime sign-off for `resource.rs`, `draw.rs`, `host.rs`, and `shadow.rs`, then continue the 260-file inventory. Separately, run the focused staging/fence tests and the full Windows workspace CI from a real checkout before treating the implementation as runtime-validated.
