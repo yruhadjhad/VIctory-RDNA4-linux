@@ -114,9 +114,10 @@ pub(super) struct Memory {
 }
 
 // SAFETY: the resource is a free-threaded COM object and its persistent
-// mapping remains valid while the resource is owned. Memory has one Rust
-// owner; CPU writes are partitioned into disjoint ranges before submission,
-// and the mapped pointer is not dereferenced after it returns to SPARE.
+// mapping remains valid while the resource is owned. SPARE's mutex gives the
+// mapping one owner at a time; CPU writes are partitioned into disjoint ranges,
+// and it is not rewritten after submission until the fence-retired Memory is
+// taken from SPARE for a later submission.
 unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
