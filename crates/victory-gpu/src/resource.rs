@@ -1328,7 +1328,6 @@ fn cached_bucket(
 /// a tenth of a second via [`crate::host::now_ms`]).
 #[cfg(windows)]
 fn video_memory_percent() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
     cached_bucket(&LAST, tenth, 8, || {
@@ -2019,7 +2018,6 @@ pub(crate) fn targets_room_kept() -> u64 {
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]
 pub(crate) fn room_lately() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     // The tenth of a second of the last asking, counted from 1, and its
     // answer in the lowest bit.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
