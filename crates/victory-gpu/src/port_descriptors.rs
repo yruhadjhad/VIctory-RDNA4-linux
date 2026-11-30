@@ -688,6 +688,14 @@ pub(crate) fn line(frames: f64) {
         MISSED_ALL.load(Relaxed),
         if writers.is_empty() { "none".into() } else { writers }
     );
+
+    #[test]
+    fn mark_map_capacity_never_shrinks_across_heap_replacement() {
+        let large = map_capacity(4096);
+        let small = map_capacity(128);
+        assert!(large >= 4096);
+        assert!(small >= large);
+    }
 }
 
 #[cfg(test)]
@@ -870,18 +878,5 @@ mod tests {
 
         let_go(start);
         WRITERS.lock().unwrap().clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mark_map_capacity_never_shrinks_across_heap_replacement() {
-        let large = map_capacity(4096);
-        let small = map_capacity(128);
-        assert!(large >= 4096);
-        assert!(small >= large);
     }
 }
