@@ -1254,3 +1254,26 @@ Status: **implemented; local build/test verification pending.**
 - `cargo check`, `cargo test`, and `cargo clippy`: **not run**. No local Cargo execution environment or successful CI result is available here.
 
 Next: continue Stage 4C by auditing the remaining Rust files and unsafe blocks, then review the pool and queue changes against local compile/test output before moving to extra stages.
+
+
+## Stage 4C — Unsafe-surface reduction and CI-path check (2026-11-30)
+
+Status: **targeted unsafe reduction implemented; broad 260-file audit remains in progress.**
+
+- `crates/victory-gpu/src/texture.rs`
+  - Added typed `resource_ptr(&ID3D12Resource)` using `Interface::as_raw().cast()`.
+  - Replaced all **10** borrowed `D3D12_TEXTURE_COPY_LOCATION.pResource` `transmute_copy` operations with the typed pointer helper. The COM owner remains alive through command recording (the staging Arc, alias Arc, local resource, or host-list keep).
+  - Rewrote the `Staging` and `Through` `unsafe impl Send/Sync` comments to state the actual ownership, exclusive staging-lease, immutable-footprint, and single-drawing-queue invariants.
+  - No new unsafe operation was introduced; 10 unnecessary unsafe pointer conversions were removed.
+- `crates/victory-gpu/src/host/send.rs`
+  - Replaced the compute root-signature `transmute_copy` with a borrowed `Interface::as_raw().cast()` pointer.
+  - Clarified the persistent mapped-memory `Send` invariant.
+- `crates/victory-gpu/src/host.rs`
+  - `upload_buffer()` now rejects a null pointer even if `Map` reports success, before exposing it to raw-pointer writers. The Map safety comment now states the resource/mapping lifetime.
+- `crates/victory-gpu/src/pool.rs`
+  - Focused review of all unsafe sites: mapped staging pointer arithmetic and zeroing are bounded by the exclusively allocated `Piece`; the custom COM `Reclaim` object uses a static three-entry IUnknown vtable and atomic refcount; the texture's private-data interface holds the reclaim object until resource destruction; on `SetPrivateDataInterface` failure the object is deliberately forgotten so the piece is never reused under a possibly live texture; placed-resource creation uses a live heap and uniquely reserved range.
+  - Existing range coalescing, submission watermark, and resting delay remain unchanged.
+- Unsafe audit count: **5 / 260** files have completed file-level unsafe/lifetime sign-off (`host/upq.rs`, `host/send.rs`, `texstore.rs`, `upload.rs`, `pool.rs`). The initial keyword inventory remains 16 / 260. `texture.rs`, `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs` still require full file-level sign-off.
+- The target's `.github/workflows/ci.yml` runs Clippy (default and all-features), default tests, and diagnostics tests on pull requests; push triggers are only `main` and `a-publier`. It has no `workflow_dispatch` trigger. I did not open a pull request or push to a release branch just to trigger CI. No build/test result is claimed.
+
+Next: continue the semantic unsafe audit file by file, starting with `resource.rs`, `host.rs`, `draw.rs`, and `shadow.rs`; then review Stage 4 changes against the local Windows cross-build and game logs.
