@@ -11,7 +11,6 @@
 //! often states the reason. Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -532,7 +531,7 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
     if ctx.Rip as usize == at {
         ctx.Rip += 1;
     }
-    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n <= 3 || n.is_power_of_two() {
         tracing::warn!(
             offset = format_args!("{offset:#x}"),

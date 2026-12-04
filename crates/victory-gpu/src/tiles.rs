@@ -126,6 +126,99 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// Tile bytes removed from the free pool but not yet published as mapped.
+static PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pending_bytes() -> u64 {
+    PENDING_BYTES.load(Ordering::Acquire)
+}
+
+fn free_pool_bytes(capacity: u64, given: u64, pending: u64) -> u64 {
+    capacity.saturating_sub(given).saturating_sub(pending)
+}
+
+pub(crate) fn pending_overflow(free_capacity: u64, pending: u64) -> u64 {
+    pending.saturating_sub(free_capacity)
+}
+
+/// Free tile-heap capacity, excluding both mapped and in-progress runs.
+pub(crate) fn pool_room() -> u64 {
+    pool_room_for_pending(pending_bytes())
+}
+
+pub(crate) fn pool_room_for_pending(pending: u64) -> u64 {
+    free_pool_bytes(
+        STATS[3].load(Ordering::Acquire),
+        STATS[2].load(Ordering::Acquire),
+        pending,
+    )
+}
+
+struct PendingTileBytes {
+    bytes: u64,
+    committed: bool,
+}
+
+impl PendingTileBytes {
+    fn new(bytes: u64) -> Self {
+        PENDING_BYTES.fetch_add(bytes, Ordering::AcqRel);
+        Self { bytes, committed: false }
+    }
+
+    fn commit(&mut self) {
+        PENDING_BYTES.fetch_sub(self.bytes, Ordering::Release);
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingTileBytes {
+    fn drop(&mut self) {
+        if !self.committed {
+            PENDING_BYTES.fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
+}
+
+struct TileAllocation {
+    heap: ID3D12Heap,
+    index: usize,
+    runs: Vec<(u32, u32)>,
+    bytes: u64,
+    pending: PendingTileBytes,
+    committed: bool,
+}
+
+impl TileAllocation {
+    fn commit(mut self) -> (usize, Vec<(u32, u32)>) {
+        STATS[2].fetch_add(self.bytes, Ordering::Relaxed);
+        self.pending.commit();
+        self.committed = true;
+        (self.index, std::mem::take(&mut self.runs))
+    }
+}
+
+impl Drop for TileAllocation {
+    fn drop(&mut self) {
+        if !self.committed {
+            give_back(self.index, &self.runs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tile_pool_accounting_tests {
+    use super::free_pool_bytes;
+
+    #[test]
+    fn free_pool_capacity_excludes_mapped_and_pending_tiles() {
+        assert_eq!(free_pool_bytes(64, 16, 8), 40);
+        assert_eq!(free_pool_bytes(64, 64, 0), 0);
+        assert_eq!(free_pool_bytes(64, 48, 32), 0);
+        assert_eq!(super::pending_overflow(64, 40), 0);
+        assert_eq!(super::pending_overflow(64, 80), 16);
+    }
+}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
@@ -151,10 +244,14 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+fn take(device: &ID3D12Device, count: u32) -> Option<TileAllocation> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    // Publish pending bytes before growing the heap or removing a free run,
+    // so concurrent room checks cannot mistake this allocation for free pool.
+    let bytes = u64::from(count) * TILE;
+    let pending = PendingTileBytes::new(bytes);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
     let index = match found {
@@ -172,6 +269,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             let mut made: Option<ID3D12Heap> = None;
             // SAFETY: plain creation; the out pointer is ours.
             if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
@@ -196,7 +294,11 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let mut runs = Vec::new();
     let mut left = count;
     while left > 0 {
-        let &(start, tiles) = h.free.first()?;
+        let Some(&(start, tiles)) = h.free.first() else {
+            h.free.extend(runs.iter().copied());
+            coalesce_free(h);
+            return None;
+        };
         let part = tiles.min(left);
         runs.push((start, part));
         if part == tiles {
@@ -206,7 +308,26 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         }
         left -= part;
     }
-    Some((h.heap.clone(), index, runs))
+    Some(TileAllocation {
+        heap: h.heap.clone(),
+        index,
+        runs,
+        bytes,
+        pending,
+        committed: false,
+    })
+}
+
+fn coalesce_free(heap: &mut Heap) {
+    heap.free.sort_unstable();
+    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(heap.free.len());
+    for &(from, tiles) in &heap.free {
+        match joined.last_mut() {
+            Some(last) if last.0 + last.1 == from => last.1 += tiles,
+            _ => joined.push((from, tiles)),
+        }
+    }
+    heap.free = joined;
 }
 
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
@@ -220,15 +341,7 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         return;
     };
     h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
-        }
-    }
-    h.free = joined;
+    coalesce_free(h);
     let all_free = h.free_tiles() == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
@@ -530,7 +643,7 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let Some(allocation) = take(device, tiles) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -545,22 +658,22 @@ impl Tiled {
             };
             // One region, the subresource's tiles in order, on as many
             // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; allocation.runs.len()];
+            let starts: Vec<u32> = allocation.runs.iter().map(|run| run.0).collect();
+            let counts: Vec<u32> = allocation.runs.iter().map(|run| run.1).collect();
             let began = std::time::Instant::now();
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // allocation.runs.len() ranges whose counts add up to `tiles`, in
+            // three arrays of that length that live through the call.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
                     1,
                     Some(&raw const at),
                     Some(&raw const size),
-                    &heap,
-                    runs.len() as u32,
+                    &allocation.heap,
+                    allocation.runs.len() as u32,
                     Some(flags.as_ptr()),
                     Some(starts.as_ptr()),
                     Some(counts.as_ptr()),
@@ -569,14 +682,14 @@ impl Tiled {
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let (index, runs) = allocation.commit();
             match level {
                 Some(level) => given.levels[level] = true,
                 None => given.packed = true,
             }
-            for &(start, count) in &runs {
+            for (start, count) in runs {
                 given.runs.push((index, start, count));
             }
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
         }
         let with_tiles = |level: u32| {
@@ -692,12 +805,14 @@ pub(crate) fn status() {
     }
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);
+    let pending = pending_bytes();
+    let free = pool_room();
     tracing::info!(
         "textures with levels on demand: {} alive ({} made so far), {} MB of the card given to {} levels in all, \
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
-         the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
-         UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         the pool's heaps {} MB ({} MB given, {} MB free, {} MB pending, {} given back to the card so far); \
+         since the line before: {} calls of UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; \
+         {} uploads left a held level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
         s[0],
         s[4],
         s[2] >> 20,
@@ -705,6 +820,9 @@ pub(crate) fn status() {
         s[1].saturating_sub(s[2]) >> 20,
         s[1] >> 20,
         s[3] >> 20,
+        s[2] >> 20,
+        free >> 20,
+        pending >> 20,
         s[8],
         calls,
         micros,
@@ -1252,9 +1370,10 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
-        give_back(singles[0].1, &singles[0].2);
-        give_back(singles[2].1, &singles[2].2);
+        let mut singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        // Dropping an uncommitted allocation returns its runs through RAII.
+        drop(singles.remove(0));
+        drop(singles.remove(1));
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
         let layout = rig.footprints(&desc);
         let (texture, tiled) = rig.reserved(&desc);
@@ -1267,7 +1386,7 @@ void look() {
         let upload = rig.filled(&layout, |_| 0x77);
         let read = rig.round_trip(&texture, &layout, Some(&upload));
         assert!(all(&read[1], 0x77), "level 1 reads {:?}", read[1]);
-        give_back(singles[1].1, &singles[1].2);
+        drop(singles.remove(0));
     }
 
     /// (v) A view made by [`show_from`] of a texture whose level 0 has no

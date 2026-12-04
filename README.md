@@ -1,4 +1,4 @@
-# VIctory on RDNA 4 under Linux
+# VIctory on Linux, Windows and RDNA hardware
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox
 Series title on a PC from files the user supplies. This fork runs it **on Linux under Wine/Proton, on
@@ -40,6 +40,68 @@ this frame rate it flickers while moving, so it is off for now.
 
 Known to be wrong: ~330 draws a frame are dropped (the ray-tracing builder is off), so indoor light is
 an approximation; loading the world takes over 40 s, and memory grows with play time.
+
+## Additional target: Ryzen AI 7 350 / Radeon 860M
+
+The Linux-first low-memory profile also targets this 16 GiB UMA laptop:
+
+| Part | Setup |
+|---|---|
+| CPU | AMD Ryzen AI 7 350 (8 cores / 16 threads, Zen 5 / Zen 5c) |
+| GPU | AMD Radeon 860M integrated graphics (RDNA 3.5, GFX1150) |
+| Memory | 16 GiB system memory shared by Fedora, the CPU, Wine and the GPU |
+| OS | Fedora KDE Plasma on Wayland |
+| Runtime | UMU-Proton / Wine + VKD3D-Proton + Mesa RADV |
+| Build | Rust MSVC target via cargo-xwin (`x86_64-pc-windows-msvc`) |
+
+This is an optimization target, **not a completed performance benchmark**. The RX 9070 XT
+measurements above must not be treated as expected 860M performance. The 860M profile
+is in [`scripts/linux/settings-860m.sh`](scripts/linux/settings-860m.sh); it limits
+speculative texture work, retained staging/pool memory, DirectStorage worker count and
+idle command-prelude retention. A stable 30 FPS and a 6–8 GiB resident-memory ceiling
+remain goals to validate on the laptop.
+
+The same Win32 executable remains the intended runtime on native Windows and under
+Wine/Proton on Linux. Linux-specific launch and memory policies are kept in the Linux
+scripts/profile; shared Rust code continues to target Windows MSVC.
+
+The separate Windows desktop validation target is a Ryzen 7 7800X3D, 32 GiB DDR5 and
+Radeon RX 7900 XT. It is not represented as tested by the measurements above.
+
+
+### D3D12 state filtering and deferred destruction
+
+The command-list state cache suppresses redundant PSO, root-signature, descriptor-heap,
+render-target, root-constant, topology, viewport, scissor, blend, stencil and depth-bound
+updates. Root-constant payload storage is reused per root parameter and invalidated when
+the host root signature or command list changes.
+
+Host resources and COM objects are retired against two independent clocks: the last
+possibly using submission must have completed, and two full frames must have elapsed
+(`VICTORY_BURY_FRAMES=2`). An optional `VICTORY_BURY_LAG` adds a submission-count grace
+period; the 860M profile sets it to zero so high submission rates do not retain resources
+for an unbounded number of frames. This policy applies to native Windows and Wine/Proton.
+
+The write-watch journal already uses sharded page-note locks, submission-wide ahead
+queries, and reusable per-thread GetWriteWatch answer buffers. Diagnostics builds already
+record GetWriteWatch duration and call counts. The pipeline library also already releases
+mapped-file pages after quiet periods, while shader-cache entries are weakly held and
+pruned. Those mechanisms are being audited and measured before deeper redesign.
+
+### Profile Wine/Proton syscall and synchronization overhead
+
+Before changing Wine synchronization or memory-mapping behavior, capture a syscall summary
+for the full Proton/Wine process tree:
+
+```bash
+bash scripts/linux/profile-wine-syscalls.sh
+```
+
+The report is written to `~/Games/victory/logs/wine-syscalls-*.log`. It summarizes
+futex, GPU ioctl, virtual-memory, file I/O, event and process syscalls. This is a
+diagnostic run only: ptrace adds overhead, so do not compare its FPS to normal runs.
+Use the syscall counts and wall-time totals to choose a hot path, then benchmark again
+without tracing. Set `STRACE_SYSCALLS=futex,ioctl,mmap,mprotect,munmap` to narrow it.
 
 ## How to run it on Linux
 

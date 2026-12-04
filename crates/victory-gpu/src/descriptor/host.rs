@@ -1210,10 +1210,47 @@ impl Queued {
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
 /// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+type Candidate = (u64, u32, u64);
+type Due = [Vec<Candidate>; 2];
+
+/// Keep the newest `limit` writes in a bounded min-heap.
+fn keep_newest(
+    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<Candidate>>,
+    item: Candidate,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(std::cmp::Reverse(item));
+    } else if heap.peek().is_some_and(|oldest| item > oldest.0) {
+        heap.pop();
+        heap.push(std::cmp::Reverse(item));
+    }
+}
+
+/// Keep the oldest `limit` writes in a bounded max-heap.
+fn keep_oldest(
+    heap: &mut std::collections::BinaryHeap<Candidate>,
+    item: Candidate,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(item);
+    } else if heap.peek().is_some_and(|newest| item < *newest) {
+        heap.pop();
+        heap.push(item);
+    }
+}
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        // A new write supersedes any previous full-card hold for this slot.
+        self.held.remove(&index);
         if !self.restored.is_empty() {
             self.restored.remove(&index);
         }
@@ -1224,6 +1261,10 @@ impl TextureQueue {
 
     fn take_out(&mut self, index: u32) -> bool {
         let was = self.slots.remove(&index).is_some();
+        // A held entry is only meaningful while its exact queued write lives.
+        // Remove it here rather than retaining stale indices until card room
+        // returns (which may be much later or never).
+        self.held.remove(&index);
         if was {
             self.queued.set(index, false);
         }
@@ -1295,26 +1336,108 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.all_due_and_census(frame, max).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
-        let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+    /// The due slots and frame census from one traversal. Candidate storage
+    /// never grows with the full backlog: rechecked slots retain their newest
+    /// `max`, while fresh slots retain only the newest/oldest extremes needed
+    /// by the alternating service order. The census still accounts for every
+    /// slot, but a 35,000-entry due backlog no longer creates 35,000 tuples.
+    fn all_due_and_census(&self, frame: u64, max: usize) -> (Due, [u64; 5]) {
+        let mut again = std::collections::BinaryHeap::new();
+        let mut fresh = Vec::with_capacity(max.min(4096));
+        let mut fresh_newest = std::collections::BinaryHeap::new();
+        let mut fresh_oldest = std::collections::BinaryHeap::new();
+        let mut fresh_overflow = false;
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+                if max == 0 {
+                    continue;
+                }
+                let candidate = (w.written, index, w.write);
+                if w.looks > 0 || w.mapped > 0 {
+                    keep_newest(&mut again, candidate, max);
+                } else if fresh_overflow {
+                    keep_newest(&mut fresh_newest, candidate, max.div_ceil(2));
+                    keep_oldest(&mut fresh_oldest, candidate, max / 2);
+                } else {
+                    fresh.push(candidate);
+                    if fresh.len() > max {
+                        fresh_overflow = true;
+                        for item in fresh.drain(..) {
+                            keep_newest(&mut fresh_newest, item, max.div_ceil(2));
+                            keep_oldest(&mut fresh_oldest, item, max / 2);
+                        }
+                    }
+                }
+            }
         }
-        due
+        let again: Vec<Candidate> = again.into_iter().map(|item| item.0).collect();
+        if fresh_overflow {
+            fresh.extend(fresh_newest.into_iter().map(|item| item.0));
+            fresh.extend(fresh_oldest);
+        }
+        ([again, fresh], census)
     }
 
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
+    /// What TextureQueue::due says of due. Only the entries that
+    /// can be returned are sorted: a busy scene can have tens of thousands
+    /// due, while the pass normally serves at most 4,096.
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+
+        // Re-looked-at slots always precede fresh ones. Keep only the newest
+        // max candidates before sorting, instead of sorting the whole queue.
+        if again.len() > max {
+            let _ = again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        let remaining = max.saturating_sub(again.len()).min(fresh.len());
+        if remaining == 0 {
+            return again.into_iter().map(|(_, index, write)| (index, write)).collect();
+        }
+
+        // Fresh entries alternate newest and oldest. When there are more
+        // than fit, select the newest ceil(n/2) and oldest floor(n/2) in
+        // linear time, then sort only that bounded selection.
+        if fresh.len() > remaining {
+            let newest = remaining.div_ceil(2);
+            let oldest = remaining / 2;
+            let (newest_items, middle, older_items) = fresh.select_nth_unstable_by(newest, newest_first);
+            let mut selected = Vec::with_capacity(remaining);
+            selected.extend_from_slice(newest_items);
+            if oldest > 0 {
+                if older_items.len() >= oldest {
+                    let old_start = older_items.len() - oldest;
+                    let (_, pivot, oldest_items) = older_items.select_nth_unstable_by(old_start, newest_first);
+                    selected.push(*pivot);
+                    selected.extend_from_slice(oldest_items);
+                } else {
+                    selected.push(*middle);
+                    selected.extend_from_slice(older_items);
+                }
+            }
+            selected.sort_unstable_by(newest_first);
+            fresh = selected;
+        } else {
+            fresh.sort_unstable_by(newest_first);
+        }
+
+        let mut order: Vec<(u32, u64)> = again.into_iter().map(|(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
@@ -1324,7 +1447,6 @@ impl TextureQueue {
                 order.push((fresh[old].1, fresh[old].2));
             }
         }
-        order.truncate(max);
         order
     }
 
@@ -1443,23 +1565,9 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
+    /// For tests and callers that need only the frame census.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.all_due_and_census(frame, 0).1
     }
 }
 
@@ -2162,7 +2270,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.all_due_and_census(frame, max)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -6443,6 +6551,53 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(7, 4, 4, false);
         q.recheck(7, q.due(4, 10)[0].1, 5, (0x1000, 0x2000), 6, 0, 4, false);
         assert_eq!(q.checked(7).map(|c| c.5), Some(false));
+    }
+
+    #[test]
+    fn stale_full_card_holds_are_removed_on_rewrite_and_completion() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let first = q.slots[&7].write;
+        q.hold(7, first, 100);
+        assert_eq!(q.held.get(&7), Some(&first));
+
+        // A new write supersedes the old held write and is due on its own.
+        q.written(7, 2, 2, false);
+        assert!(!q.held.contains_key(&7));
+        let second = q.slots[&7].write;
+        q.hold(7, second, 100);
+        q.done(7, second);
+        assert!(!q.slots.contains_key(&7), "completion removes the queued slot");
+        assert!(!q.held.contains_key(&7));
+        assert!(q.slots.is_empty());
+    }
+
+    #[test]
+    fn due_list_and_census_are_consistent_from_one_snapshot() {
+        let mut q = TextureQueue::default();
+        for i in 0..32u32 {
+            q.written(i, u64::from(i), u64::from(i % 3), false);
+        }
+        let write2 = q.slots[&2].write;
+        q.later(2, write2, 1, 4);
+        let write4 = q.slots[&4].write;
+        q.hold(4, write4, 20);
+        let (due, census) = q.all_due_and_census(5, 16);
+        assert_eq!(TextureQueue::in_order(due, 16), q.due(5, 16));
+        assert_eq!(census, q.census(5));
+    }
+
+    #[test]
+    fn a_large_texture_backlog_selects_newest_and_oldest_without_sorting_all() {
+        let mut q = TextureQueue::default();
+        for i in 0..20_000u32 {
+            q.written(i, u64::from(i), 0, false);
+        }
+        let (bounded, census) = q.all_due_and_census(20_000, 8);
+        assert!(bounded[0].len() + bounded[1].len() <= 8, "candidate storage is capped before ordering");
+        assert_eq!(census, [20_000, 20_000, 0, 0, 19_999]);
+        let order: Vec<u32> = TextureQueue::in_order(bounded, 8).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [19_999, 0, 19_998, 1, 19_997, 2, 19_996, 3]);
     }
 
     /// The queue of textures picked by index serves the slots looked at

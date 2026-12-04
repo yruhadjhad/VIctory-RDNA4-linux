@@ -842,13 +842,22 @@ pub(crate) extern "system" fn allocation_info(
     count: u32,
     descs: *const ResourceDesc,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count != 0 && descs.is_null() {
+        // Invalid input: preserve the documented unknown-size result.
+        // SAFETY: checked non-null; the caller supplies the output slot.
+        unsafe { out.write(AllocationInfo { size: u64::MAX, alignment: 0 }) };
+        return out;
+    }
+    let descs = if count == 0 {
         &[][..]
     } else {
-        // SAFETY: the title passes `count` descriptions.
+        // SAFETY: the title passes count initialized descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    // SAFETY: the caller passes room for the value.
+    // SAFETY: checked non-null; the caller supplies room for the value.
     unsafe { out.write(place(descs.iter(), |_, _| ())) };
     out
 }
@@ -880,19 +889,28 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count != 0 && descs.is_null() {
+        // Invalid input: preserve the documented unknown-size result.
+        // SAFETY: checked non-null; the caller supplies the output slot.
+        unsafe { out.write(AllocationInfo { size: u64::MAX, alignment: 0 }) };
+        return out;
+    }
+    let descs = if count == 0 {
         &[][..]
     } else {
-        // SAFETY: the title passes `count` descriptions.
+        // SAFETY: the title passes count initialized descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     let total = place(descs.iter().map(|d| &d.desc), |i, info| {
         if !each.is_null() {
-            // SAFETY: the title passes room for `count` entries.
+            // SAFETY: the title passes room for count entries.
             unsafe { each.add(i).write(info) };
         }
     });
-    // SAFETY: the caller passes room for the value.
+    // SAFETY: checked non-null; the caller supplies room for the value.
     unsafe { out.write(total) };
     out
 }
@@ -1279,23 +1297,45 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Publishes a small cached answer for a monotonically increasing time
+/// bucket. A slower query for an older bucket cannot overwrite a newer one.
+fn cached_bucket(
+    last: &std::sync::atomic::AtomicU64,
+    bucket: u64,
+    bits: u32,
+    compute: impl FnOnce() -> u64,
+) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mask = (1u64 << bits) - 1;
+    let mut seen = last.load(Relaxed);
+    if seen >> bits == bucket {
+        return seen & mask;
+    }
+    let answer = compute() & mask;
+    let value = (bucket << bits) | answer;
+    loop {
+        if seen >> bits >= bucket {
+            return seen & mask;
+        }
+        match last.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
+            Ok(_) => return answer,
+            Err(actual) => seen = actual,
+        }
+    }
+}
+
 /// The share of the card's local VRAM budget in use, in percent (cached for
 /// a tenth of a second via [`crate::host::now_ms`]).
 #[cfg(windows)]
 fn video_memory_percent() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 8 == tenth {
-        return last & 0xff;
-    }
-    let pct = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
-    LAST.store((tenth << 8) | pct, Relaxed);
-    pct
+    cached_bucket(&LAST, tenth, 8, || {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
+            .unwrap_or(0)
+    })
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
@@ -1698,6 +1738,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+        let mut filled_reservation = None;
+        let mut admission_deferred = false;
         // Levels on demand (`crate::tiles`): a texture the title places in
         // memory and fills, of a megabyte or more, that does not hold all
         // its levels now, is made without memory and given it level by
@@ -1724,7 +1766,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(
+                    &r.desc,
+                    r.host.state,
+                    clear,
+                    true,
+                    &mut filled_reservation,
+                    &mut admission_deferred,
+                )
+            } else {
+                None
+            };
+            if admission_deferred {
+                return None;
+            }
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1757,8 +1813,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                &mut filled_reservation,
+                &mut admission_deferred,
+            ),
         };
+        if admission_deferred {
+            return None;
+        }
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -1782,16 +1847,34 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
+        let filled = fills(&r.desc);
+        if filled {
+            let Some(reservation) = filled_reservation.as_ref() else {
+                tracing::error!(resource = ?this, "filled host texture reached publication without a byte reservation");
+                return None;
+            };
+            if host.bytes > reservation.bytes {
+                tracing::error!(
+                    resource = ?this,
+                    reserved_bytes = reservation.bytes,
+                    actual_bytes = host.bytes,
+                    "host texture allocation exceeded its admission reservation"
+                );
+                return None;
+            }
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
-        if host.filled {
+        host.filled = filled;
+        if filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
+            // Publish live accounting before releasing the pending reservation.
+            drop(filled_reservation.take());
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -1872,33 +1955,227 @@ fn sweep_for_texture_budget(
 }
 
 /// Whether more host copies of textures the title fills may be made for
-/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// shaders that pick textures by index (`draw.rs` `heap_textures`).
+/// The explicit texture-copy cap is an additional limit, not a replacement
+/// for the adapter budget check. Account for reusable texture-pool blocks,
+/// buffer mirrors, and memory reserved for render targets.
+///
+/// When DXGI reports budgets, both local and non-local segments must retain
+/// the configured headroom. A missing budget is handled by the caller's
+/// conservative fallback.
+#[cfg(any(windows, test))]
+pub(crate) fn card_has_room(
+    memory: Option<[u64; 4]>,
+    pool_room: u64,
+    buffer_room: u64,
+    target_room: u64,
+    percent: u64,
+) -> Option<bool> {
+    card_has_room_with_pending(memory, pool_room, buffer_room, target_room, 0, 0, percent)
+}
+
+#[cfg(any(windows, test))]
+fn card_has_room_with_pending(
+    memory: Option<[u64; 4]>,
+    pool_room: u64,
+    buffer_room: u64,
+    target_room: u64,
+    pending_local_bytes: u64,
+    pending_shared_bytes: u64,
+    percent: u64,
+) -> Option<bool> {
+    memory.map(|[budget, used, shared_budget, shared_used]| {
+        let ceiling = percent.clamp(50, 97);
+        let accounted = used
+            .saturating_sub(pool_room)
+            .saturating_add(buffer_room)
+            .saturating_add(target_room)
+            .saturating_add(pending_local_bytes);
+        let local_has_room = accounted < budget / 100 * ceiling;
+        // DXGI shared usage already includes committed tile heaps and their
+        // free ranges. Add host reservations and only tile bytes beyond the
+        // current free capacity, which may still be waiting on heap growth.
+        let shared_has_room = shared_budget == 0
+            || shared_used.saturating_add(pending_shared_bytes) < shared_budget / 100 * ceiling;
+        local_has_room && shared_has_room
+    })
+}
+
+#[cfg(test)]
+mod pending_admission_tests {
+    use super::card_has_room_with_pending;
+
+    #[test]
+    fn pending_texture_bytes_respect_local_budget_headroom() {
+        let memory = Some([1000, 700, 0, 0]);
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 100, 80), Some(false));
+    }
+
+    #[test]
+    fn pending_texture_bytes_respect_shared_budget_headroom() {
+        let memory = Some([1000, 100, 1000, 700]);
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 99, 99, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 0, 0, 0, 100, 100, 80), Some(false));
+    }
+
+    #[test]
+    fn pending_texture_bytes_are_in_addition_to_pool_and_target_accounting() {
+        let memory = Some([1000, 750, 0, 0]);
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 149, 149, 80), Some(true));
+        assert_eq!(card_has_room_with_pending(memory, 100, 0, 0, 150, 150, 80), Some(false));
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+static RESERVED_FILLED_TEXTURE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+struct FilledTextureReservation {
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Drop for FilledTextureReservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            RESERVED_FILLED_TEXTURE_BYTES.fetch_sub(
+                self.bytes,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn texture_room_with_pending(
+    memory: Option<[u64; 4]>,
+    pending_filled_bytes: u64,
+    pending_tile_bytes: u64,
+) -> bool {
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    let filled = filled_texture_bytes();
+    let filled = filled_texture_bytes()
+        .saturating_add(pending_filled_bytes)
+        .saturating_add(pending_tile_bytes);
+    let tile_free_before = crate::tiles::pool_room_for_pending(0);
+    let tile_pending_overflow = crate::tiles::pending_overflow(tile_free_before, pending_tile_bytes);
+    let pool_room = crate::pool::texture_room().saturating_add(
+        crate::tiles::pool_room_for_pending(pending_tile_bytes),
+    );
+    // Pending tiles within an existing heap are reflected by the reduced
+    // pool-room term. Bytes beyond current free capacity are waiting on heap
+    // growth and must be counted separately until that capacity is published.
+    let pending_local = pending_filled_bytes.saturating_add(tile_pending_overflow);
+    let pending_shared = pending_filled_bytes.saturating_add(tile_pending_overflow);
     if let Some(limit) = texture_budget_bytes() {
-        return filled < limit;
+        if filled >= limit {
+            return false;
+        }
+        return match memory {
+            Some(_) => card_has_room_with_pending(
+                memory,
+                pool_room,
+                crate::shadow::card_room_kept(),
+                targets_room_kept(),
+                pending_local,
+                pending_shared,
+                room_percent(),
+            )
+            .unwrap_or(false),
+            None => true,
+        };
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
     }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
-        }
+        Some(_) => card_has_room_with_pending(
+            memory,
+            pool_room,
+            crate::shadow::card_room_kept(),
+            targets_room_kept(),
+            pending_filled_bytes,
+            pending_shared,
+            room_percent(),
+        )
+        .unwrap_or(false),
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+#[cfg(windows)]
+fn filled_texture_room(memory: Option<[u64; 4]>, pending_filled_bytes: u64) -> bool {
+    texture_room_with_pending(memory, pending_filled_bytes, crate::tiles::pending_bytes())
+}
+
+#[cfg(windows)]
+fn reserve_filled_texture(
+    bytes: u64,
+    memory: Option<[u64; 4]>,
+) -> Option<FilledTextureReservation> {
+    use std::sync::atomic::Ordering;
+    if bytes == 0 {
+        return None;
+    }
+    let mut reserved = RESERVED_FILLED_TEXTURE_BYTES.load(Ordering::Acquire);
+    loop {
+        let next = reserved.checked_add(bytes)?;
+        if !filled_texture_room(memory, next) {
+            return None;
+        }
+        match RESERVED_FILLED_TEXTURE_BYTES.compare_exchange_weak(
+            reserved,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(FilledTextureReservation { bytes }),
+            Err(actual) => reserved = actual,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn admission_line() {
+    let live = filled_texture_bytes();
+    let pending_host = RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire);
+    let pending_tiles = crate::tiles::pending_bytes();
+    let total = filled_texture_bytes_with_reservations();
+    let cap = texture_budget_bytes();
+    tracing::info!(
+        live_mib = live >> 20,
+        pending_host_mib = pending_host >> 20,
+        pending_tile_mib = pending_tiles >> 20,
+        accounted_mib = total >> 20,
+        explicit_cap_mib = cap.unwrap_or(0) >> 20,
+        explicit_cap_enabled = cap.is_some(),
+        texture_pool_free_mib = crate::pool::texture_room() >> 20,
+        tile_pool_free_mib = crate::tiles::pool_room() >> 20,
+        "texture and tile allocation admission"
+    );
+}
+
+#[cfg(windows)]
+fn filled_texture_bytes_with_reservations() -> u64 {
+    filled_texture_bytes()
+        .saturating_add(RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire))
+        .saturating_add(crate::tiles::pending_bytes())
+}
+
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    #[cfg(windows)]
+    {
+        filled_texture_room(
+            memory,
+            RESERVED_FILLED_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = memory;
+        false
     }
 }
 
@@ -1938,18 +2215,13 @@ pub(crate) fn targets_room_kept() -> u64 {
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]
 pub(crate) fn room_lately() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     // The tenth of a second of the last asking, counted from 1, and its
     // answer in the lowest bit.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 1 == tenth {
-        return last & 1 != 0;
-    }
-    let room = room(crate::host::host().and_then(|h| h.video_memory()));
-    LAST.store((tenth << 1) | u64::from(room), Relaxed);
-    room
+    cached_bucket(&LAST, tenth, 1, || {
+        u64::from(room(crate::host::host().and_then(|h| h.video_memory())))
+    }) != 0
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -2250,8 +2522,12 @@ pub(crate) fn let_go_idle() {
     if let Some(limit) = limit {
         // If a queued copy just dropped, read the live counters after its decrement.
         let retiring = RETIRING_TEXTURE_BYTES.load(Acquire);
-        (idle_ms, most, texture_most) =
-            sweep_for_texture_budget((idle_ms, most), filled_texture_bytes(), retiring, limit);
+        (idle_ms, most, texture_most) = sweep_for_texture_budget(
+            (idle_ms, most),
+            filled_texture_bytes_with_reservations(),
+            retiring,
+            limit,
+        );
     }
     if most == 0 && texture_most == 0 {
         return;
@@ -2642,8 +2918,10 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    reservation: &mut Option<FilledTextureReservation>,
+    deferred: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, reservation, deferred)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2654,6 +2932,8 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    reservation: &mut Option<FilledTextureReservation>,
+    deferred: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -2692,6 +2972,26 @@ fn host_texture_as(
     // their unordered access views plain UNORM.
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
+    }
+    if fills(desc) && reservation.is_none() {
+        // SAFETY: d is the normalized single-resource description used by
+        // the following pool, committed, or reserved creation path.
+        // SAFETY: ResourceDesc is repr(C), has the asserted D3D12 layout and
+        // size above, and resource creation below uses this same representation.
+        // Materialize the typed descriptor required by the windows 0.62 API.
+        let native_desc: D3D12_RESOURCE_DESC = unsafe {
+            std::ptr::read((&d as *const ResourceDesc).cast())
+        };
+        let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[native_desc]) };
+        if allocation.SizeInBytes == u64::MAX || allocation.SizeInBytes == 0 {
+            *deferred = true;
+            return None;
+        }
+        let Some(held) = reserve_filled_texture(allocation.SizeInBytes, host.video_memory()) else {
+            *deferred = true;
+            return None;
+        };
+        *reservation = Some(held);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
@@ -3651,6 +3951,23 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn allocation_info_rejects_null_outputs_and_zero_length_dangling_inputs() {
+        assert!(allocation_info(std::ptr::null_mut(), std::ptr::null(), 0, 0, std::ptr::null()).is_null());
+        assert!(allocation_info2(std::ptr::null_mut(), std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null_mut()).is_null());
+
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let out_ptr = &mut out as *mut AllocationInfo;
+        let dangling = std::ptr::dangling::<ResourceDesc>();
+        assert_eq!(allocation_info(out_ptr, std::ptr::null(), 0, 0, dangling), out_ptr);
+        assert_eq!(out, AllocationInfo { size: 0, alignment: KIB_64 });
+
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let out_ptr = &mut out as *mut AllocationInfo;
+        assert_eq!(allocation_info(out_ptr, std::ptr::null(), 0, 1, std::ptr::null()), out_ptr);
+        assert_eq!(out, AllocationInfo { size: u64::MAX, alignment: 0 });
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
@@ -4909,6 +5226,54 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn a_slow_old_budget_sample_cannot_overwrite_a_newer_bucket() {
+        use std::sync::atomic::AtomicU64;
+        let last = AtomicU64::new((12 << 8) | 75);
+        assert_eq!(cached_bucket(&last, 11, 8, || 10), 75);
+        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), (12 << 8) | 75);
+        assert_eq!(cached_bucket(&last, 13, 8, || 55), 55);
+        assert_eq!(last.load(std::sync::atomic::Ordering::Relaxed), (13 << 8) | 55);
+    }
+
+    #[test]
+    fn card_room_accounts_for_pool_reuse_and_future_allocations() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let memory = Some([4 * GIB, 2 * GIB, 0, 0]);
+
+        // 2 GiB in use + 256 MiB of buffer mirrors + 1 GiB of targets
+        // fits below the 90% local-memory ceiling.
+        assert_eq!(
+            card_has_room(memory, 0, 256 * MIB, GIB, 90),
+            Some(true)
+        );
+        // A larger future-target reserve must stop further texture copies.
+        assert_eq!(
+            card_has_room(memory, 0, 256 * MIB, 2 * GIB, 90),
+            Some(false)
+        );
+        // Reusable pool memory is credited rather than counted twice.
+        assert_eq!(
+            card_has_room(memory, 512 * MIB, 256 * MIB, GIB, 90),
+            Some(true)
+        );
+        // The non-local segment is independently guarded on unified-memory
+        // adapters, even when local memory still has ample room.
+        let shared_pressure = Some([4 * GIB, 2 * GIB, 2 * GIB, 1850 * MIB]);
+        assert_eq!(
+            card_has_room(shared_pressure, 0, 0, 0, 90),
+            Some(false)
+        );
+        // A driver that reports no shared budget leaves that check disabled.
+        assert_eq!(
+            card_has_room(Some([4 * GIB, 2 * GIB, 0, 0]), 0, 0, GIB, 90),
+            Some(true)
+        );
+        // Missing telemetry is handled by the caller's explicit-cap fallback.
+        assert_eq!(card_has_room(None, 0, 0, 0, 90), None);
     }
 
     #[test]

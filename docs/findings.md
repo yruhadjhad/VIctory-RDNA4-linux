@@ -110,3 +110,33 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
+
+
+## 860M follow-up: state filtering and resource retirement
+
+The low-memory branch now caches root-constant payloads per root parameter and suppresses
+identical D3D12 root-constant updates. The cache is cleared on root-signature changes,
+external compute work and command-list replay. Primitive topology and dynamic viewport,
+scissor, blend-factor, stencil-reference and depth-bound setters also skip identical state.
+
+Resource retirement now requires both completion of the last possibly using submission
+and an N+2 frame grace period. `VICTORY_BURY_FRAMES` controls the frame grace period and
+`VICTORY_BURY_LAG` optionally adds submission-count delay. The 860M profile uses two
+frames and no additional submission lag. This avoids tying the grace period to a fixed
+number of submissions per frame.
+
+The write-watch journal already has sharded page-note locks, ahead-of-submission queries,
+and reusable per-thread GetWriteWatch result storage. Diagnostics builds measure kernel
+write-watch duration. The pipeline library already releases mapped-file pages after idle
+periods. Further changes to these subsystems require measurements showing the remaining
+hot path, rather than replacing existing concurrency and coherency rules speculatively.
+
+No Windows or Fedora build/runtime benchmark has yet been run for these latest changes.
+
+
+## Wine syscall profiling
+
+Added `scripts/linux/profile-wine-syscalls.sh` to summarize futex, ioctl, virtual-memory,
+file-I/O, event and process syscalls across the Proton/Wine process tree. Its output is
+diagnostic only because ptrace perturbs timings. The report should guide targeted changes;
+normal untraced runs remain the source of FPS/frame-time measurements.

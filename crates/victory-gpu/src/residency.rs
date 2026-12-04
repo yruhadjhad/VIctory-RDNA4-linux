@@ -1,13 +1,13 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
 //!
-//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
-//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
-//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
-//! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
-//! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
-//! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
-//! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
-//! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
+//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a).
+//! Only with `VICTORY_RESIDENCY=1` ([`on`]) is system memory sampled once a
+//! second. Larger hosts enter pressure at 3 GiB physical / 4 GiB commit
+//! headroom; limited hosts (32 GiB RAM or less, or
+//! `VICTORY_RESIDENCY_LIMITED=1`) enter at 4 / 6 GiB and recover above 6 / 8.
+//! During pressure, speculative texture prefetch is capped at 64 MiB per frame
+//! on larger hosts and 8 MiB on limited hosts; critical limited-host pressure
+//! cuts it to 2 MiB. New staging growth also keeps a larger commit reserve.
 //! Off, nothing here changes anything, except that for 500 ms after the card
 //! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
 use std::sync::OnceLock;
@@ -72,18 +72,30 @@ fn sample_commit(now: u64) -> u64 {
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
 
-fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+fn has_upload_reserve(commit: u64, bake: bool, limited: bool) -> bool {
+    // Keep commit available for the title's own allocations and submissions
+    // in flight. Small hosts need a larger reserve during world-load bursts.
+    let reserve = if bake {
+        512 * MIB
+    } else if limited {
+        2 * GIB
+    } else {
+        512 * MIB
+    };
+    commit >= reserve
 }
 
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
-    // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+fn has_growth_reserve(commit: u64, bake: bool, limited: bool) -> bool {
+    // Growing a fresh 64 MiB upload block needs more headroom than reusing
+    // slices already committed in the staging pool.
+    let reserve = if bake {
+        512 * MIB
+    } else if limited {
+        3 * GIB
+    } else {
+        1024 * MIB
+    };
+    commit >= reserve
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -96,7 +108,7 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if !on() {
         return true;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    has_upload_reserve(sample_commit(now), bake, limited_host_ram())
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -110,7 +122,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now), bake, limited_host_ram())
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -121,11 +133,18 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+fn next_pressure(was: bool, physical: u64, commit: u64, limited: bool) -> bool {
+    // On <=32 GiB systems the original 3/4 GiB entry thresholds react too
+    // late for a title that can allocate several GiB during world loading.
+    let (physical_enter, physical_exit, commit_enter, commit_exit) = if limited {
+        (4 * GIB, 6 * GIB, 6 * GIB, 8 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        (3 * GIB, 5 * GIB, 4 * GIB, 6 * GIB)
+    };
+    if was {
+        physical < physical_exit || commit < commit_exit
+    } else {
+        physical <= physical_enter || commit <= commit_enter
     }
 }
 
@@ -138,7 +157,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, limited_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -168,23 +187,29 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (<1.5 GiB normally,
+/// <2.5 GiB on limited hosts) or an allocation just failed with
+/// `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let reserve = if limited_host_ram() { 2560 * MIB } else { 1536 * MIB };
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < reserve
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
+/// Limited hosts use a smaller ceiling because 64 MiB per frame can still
+/// permit nearly 2 GiB per second of speculative uploads at 30 FPS.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     if critical {
+        bytes.min(if limited { 2 << 20 } else { 16 << 20 })
+    } else if pressure {
+        bytes.min(if limited { 8 << 20 } else { 64 << 20 })
+    } else if limited && staging >= GIB {
         bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
     } else {
         bytes
     }
@@ -196,38 +221,50 @@ mod tests {
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
-        for (commit, bake, lookahead, growth) in [
-            (128 * MIB, false, false, false),
-            (256 * MIB, true, false, false),
-            (512 * MIB, true, true, false),
-            (768 * MIB, true, true, false),
-            (1024 * MIB, true, true, true),
+        for (commit, bake, limited, bake_allowed, lookahead, growth) in [
+            (256 * MIB, true, false, false, false, false),
+            (512 * MIB, true, false, true, true, true),
+            (1024 * MIB, false, false, true, true, true),
+            (1536 * MIB, false, true, true, false, false),
+            (2 * GIB, false, true, true, true, false),
+            (3 * GIB, false, true, true, true, true),
+            (512 * MIB, true, true, true, false, true),
         ] {
-            assert_eq!(has_upload_reserve(commit, true), bake);
-            assert_eq!(has_upload_reserve(commit, false), lookahead);
-            assert_eq!(has_growth_reserve(commit, false), growth);
+            assert_eq!(has_upload_reserve(commit, true, limited), bake_allowed);
+            assert_eq!(has_upload_reserve(commit, false, limited), lookahead);
+            assert_eq!(has_growth_reserve(commit, bake, limited), growth);
         }
     }
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, false));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, false));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, false));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, false));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, false));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, false));
+
+        // Limited hosts enter pressure sooner and recover only when both
+        // physical and commit headroom have comfortable margins.
+        assert!(next_pressure(false, 4 * GIB, 12 * GIB, true));
+        assert!(next_pressure(false, 12 * GIB, 6 * GIB, true));
+        assert!(next_pressure(true, 5 * GIB, 12 * GIB, true));
+        assert!(next_pressure(true, 12 * GIB, 7 * GIB, true));
+        assert!(!next_pressure(true, 6 * GIB, 8 * GIB, true));
     }
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 16 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
         assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
         assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, true, 0), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, true, 0), 2 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
     }
 }

@@ -78,11 +78,17 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
+struct RetiredAt {
+    submission: u64,
+    frame: u64,
+    object: Retired,
+}
+
+static RETIRED: [Mutex<std::collections::VecDeque<RetiredAt>>; 16] =
     [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
 
 /// The calling thread's part of [`RETIRED`].
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
+fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<RetiredAt>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
@@ -491,6 +497,8 @@ pub(crate) fn ram_sample() -> Option<(u64, u64, u64, u64, u64, u64)> {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: MEMORYSTATUSEX is a plain C output structure; dwLength is set
+    // before the API reads it, and the API initializes the fields we inspect.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: plain data the call fills in.
@@ -560,6 +568,7 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pipeline::trim_shaders();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -570,6 +579,25 @@ fn sweep() {
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+/// D3D12 returns UINT64_MAX from GetCompletedValue when the device is removed;
+/// that sentinel is not a completed fence, despite being numerically largest.
+fn fence_completed(expected: u64, completed: u64) -> bool {
+    completed != u64::MAX && completed >= expected
+}
+
+#[cfg(test)]
+mod fence_completion_tests {
+    use super::fence_completed;
+
+    #[test]
+    fn fence_watermark_rejects_incomplete_and_device_removed_values() {
+        assert!(!fence_completed(10, 9));
+        assert!(fence_completed(10, 10));
+        assert!(fence_completed(10, 12));
+        assert!(!fence_completed(10, u64::MAX));
+    }
 }
 
 /// A submission begun, as a test's list in the air stands for one (tests).
@@ -590,57 +618,133 @@ pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let frame = crate::frame::current();
+    if bury_lag() == 0
+        && bury_frames() == 0
+        && started <= FINISHED.load(Ordering::Acquire)
+    {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Any(Box::new(object))));
+    retired().push_back(RetiredAt {
+        submission: started,
+        frame,
+        object: Retired::Any(Box::new(object)),
+    });
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let frame = crate::frame::current();
+    if bury_lag() == 0
+        && bury_frames() == 0
+        && started <= FINISHED.load(Ordering::Acquire)
+    {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
+    retired().push_back(RetiredAt {
+        submission: started,
+        frame,
+        object: Retired::Resource(object),
+    });
 }
 
-/// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+/// Additional submission-count delay after the fence has completed.
+/// Defaults to zero because the explicit two-frame grace period below now
+/// provides a bounded lifetime cushion without tying retention to how many
+/// submissions happen to be recorded per frame. Set `VICTORY_BURY_LAG` to
+/// restore an additional submission delay for diagnosis.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var("VICTORY_BURY_LAG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Number of complete frames to retain objects after their last possible
+/// submission has completed. The default N+2 policy is shared by native
+/// Windows and Wine/Proton; zero disables only this additional grace period.
+fn bury_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_BURY_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn retired_ready(
+    submission: u64,
+    frame: u64,
+    finished: u64,
+    current_frame: u64,
+    submission_lag: u64,
+    frame_lag: u64,
+) -> bool {
+    submission <= finished.saturating_sub(submission_lag)
+        && current_frame.saturating_sub(frame) >= frame_lag
+}
+
+/// Drops retired objects only after both conditions hold: every possibly
+/// using submission has completed (plus any configured submission lag), and
+/// the N+2 frame grace period has elapsed. The two clocks are independent:
+/// a high submission rate cannot accidentally shorten the frame delay.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let current_frame = crate::frame::current();
+    let submission_lag = bury_lag();
+    let frame_lag = bury_frames();
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
+        let done: Vec<RetiredAt> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+            let n = retired
+                .iter()
+                .take_while(|entry| {
+                    retired_ready(
+                        entry.submission,
+                        entry.frame,
+                        finished,
+                        current_frame,
+                        submission_lag,
+                        frame_lag,
+                    )
+                })
+                .count();
             if n == 0 {
                 continue;
             }
             retired.drain(..n).collect()
         };
         drop(done);
+    }
+}
+
+#[cfg(test)]
+mod retired_lifetime_tests {
+    use super::retired_ready;
+
+    #[test]
+    fn retirement_requires_both_fence_and_two_frame_grace() {
+        assert!(!retired_ready(10, 100, 20, 101, 0, 2), "only one frame elapsed");
+        assert!(!retired_ready(10, 100, 9, 103, 0, 2), "fence is not complete");
+        assert!(retired_ready(10, 100, 10, 102, 0, 2));
+        assert!(!retired_ready(10, 100, 20, 102, 2, 2), "extra submission lag remains");
+        assert!(retired_ready(10, 100, 20, 104, 2, 2));
+    }
+
+    #[test]
+    fn frame_counter_saturates_before_first_frame() {
+        assert!(!retired_ready(0, 5, 0, 0, 0, 2));
     }
 }
 
@@ -1098,6 +1202,22 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let architecture_known = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+            .is_ok();
+        let uma = architecture_known && architecture.UMA.as_bool();
+        tracing::info!(
+            architecture_known,
+            uma,
+            cache_coherent_uma = architecture.CacheCoherentUMA.as_bool(),
+            isolated_mmu = architecture.IsolatedMMU.as_bool(),
+            "host D3D12 memory architecture"
+        );
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1192,6 +1312,22 @@ mod tests {
 
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
+    #[test]
+    fn local_video_memory_budget_survives_missing_non_local_query() {
+        let local = DXGI_QUERY_VIDEO_MEMORY_INFO {
+            Budget: 4096,
+            CurrentUsage: 1024,
+            ..Default::default()
+        };
+        assert_eq!(super::Host::video_memory_values(&local, None), [4096, 1024, 0, 0]);
+        let shared = DXGI_QUERY_VIDEO_MEMORY_INFO {
+            Budget: 8192,
+            CurrentUsage: 2048,
+            ..Default::default()
+        };
+        assert_eq!(super::Host::video_memory_values(&local, Some(&shared)), [4096, 1024, 8192, 2048]);
+    }
+
     #[test]
     fn what_is_there_is_read_and_the_rest_is_zeros() {
         use windows_sys::Win32::System::Memory::*;
@@ -1431,6 +1567,23 @@ impl Drop for HostList {
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
+
+/// The idle prelude-pool ceiling. Smaller shared-memory systems can release
+/// idle command allocators sooner; active preludes are never capped.
+/// Values above the built-in ceiling are clamped to preserve the high-end policy.
+fn prelude_keep_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(PRELUDES_KEPT)
+        .min(PRELUDES_KEPT)
+}
+
+fn preludes_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        prelude_keep_limit(std::env::var("VICTORY_PRELUDES_KEPT").ok().as_deref())
+    })
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3711,8 +3864,13 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
+                // SAFETY: a plain query of the host-owned fence.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    fail(format_args!(
+                        "host GPU device removed while landing submissions sent ahead (VICTORY_RELAY=1)"
+                    ));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3739,14 +3897,21 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                // SAFETY: the host-owned fence and this thread's live event.
+                if let Err(e) = unsafe { host.fence.SetEventOnCompletion(target, event) } {
+                    fail(format_args!("could not wait for submission fence {target} in relay ({e})"));
+                }
+                // SAFETY: event is owned by this relay thread.
+                let wait_result = unsafe { WaitForSingleObject(event, INFINITE) };
+                if wait_result.0 != 0 {
+                    fail(format_args!("waiting for submission fence {target} in relay failed ({:#x})", wait_result.0));
+                }
+                // SAFETY: a plain query of the host-owned fence.
+                let completed = unsafe { host.fence.GetCompletedValue() };
+                if !fence_completed(target, completed) {
+                    fail(format_args!(
+                        "relay wait returned before fence {target} completed (completed {completed})"
+                    ));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -5658,21 +5823,29 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                // SAFETY: the host-owned fence and event, under the submission
+                // lock; submitted is the last value signalled for these flights.
+                if let Err(e) = unsafe { self.fence.SetEventOnCompletion(*submitted, self.event) } {
+                    fail(format_args!("could not wait for {flights} submissions sent ahead ({e})"));
                 }
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                // SAFETY: the event is owned by this Host.
+                let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
+                if wait_result.0 != 0 {
+                    fail(format_args!("waiting for {flights} submissions sent ahead failed ({:#x})", wait_result.0));
+                }
+                // SAFETY: a plain query of the host-owned fence.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if !fence_completed(*submitted, completed) {
+                    fail(format_args!(
+                        "submission wait returned before fence {} completed (completed {completed})",
+                        *submitted
+                    ));
+                }
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -5977,7 +6150,7 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, this_submission) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6147,28 +6320,39 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
-            // SAFETY: closed lists; the fence and event are ours.
-            unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
+            // SAFETY: the command lists are closed and owned by this submission.
+            unsafe { self.queue.ExecuteCommandLists(group) };
+            self.card_sent();
+            // SAFETY: the queue, fence, and event are host-owned; submitted is
+            // the next monotonically increasing fence value for this queue.
+            let waited = unsafe {
+                self.queue
                     .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp);
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-                }
+                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event))
+            };
+            if let Err(e) = waited {
+                fail(format_args!("host submission fence {} could not be signalled or waited for ({e})", *submitted));
             }
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::sent(sending, *submitted, stamp);
+            working(false);
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(*submitted));
+            // SAFETY: the event is owned by this Host.
+            let wait_result = unsafe { WaitForSingleObject(self.event, INFINITE) };
+            if wait_result.0 != 0 {
+                fail(format_args!("waiting for host submission fence {} failed ({:#x})", *submitted, wait_result.0));
+            }
+            // SAFETY: a plain query of the host-owned fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if !fence_completed(*submitted, completed) {
+                fail(format_args!(
+                    "host submission wait returned before fence {} completed (completed {completed})",
+                    *submitted
+                ));
+            }
+            stood(started);
+            working(true);
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
@@ -6710,7 +6894,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
@@ -7075,7 +7259,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7200,7 +7384,7 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
-                    upload.record(self, list);
+                    upload.record(self, list, submission);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -9393,7 +9577,9 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: desc is a buffer upload resource; Map is called on the
+        // live resource returned by CreateCommittedResource. Its mapping stays
+        // valid while the returned COM resource remains alive.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
@@ -9407,7 +9593,11 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, None, Some(&mut data))?;
+                    if data.is_null() {
+                        return Err(windows::core::Error::empty());
+                    }
+                    Ok(())
                 })
         };
         #[cfg(feature = "diagnostics")]
@@ -9681,6 +9871,8 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                crate::resource::admission_line();
+                crate::draw::upload_budget_line();
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -10330,14 +10522,20 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        let (own, shared) = (own?, shared?);
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let own = own?;
+        // Local budget remains useful even if a Proton/DXGI implementation
+        // cannot report the non-local heap. The zero shared budget means
+        // "unknown/unavailable" to card_has_room; host commit pressure is
+        // independently handled by residency.rs.
+        Some(Self::video_memory_values(&own, shared.as_ref()))
     }
 
-    /// Sample the local and non-local segments independently for the panel.
+    /// Sample the local and non-local segments independently. A missing
+    /// non-local query does not discard a valid local budget.
     fn sample_video_memory(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
         let groups = self.query_video_memory_groups();
-        let [Some(own), Some(shared)] = groups else { return groups };
+        let [Some(own), shared] = &groups else { return groups };
+        let shared_used = shared.as_ref().map_or(0, |info| info.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -10345,7 +10543,7 @@ impl Host {
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let now = [own.Budget, own.CurrentUsage, shared_used];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
@@ -10362,12 +10560,35 @@ impl Host {
     }
 
     fn query_video_memory_groups(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
-        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|segment| {
+        let query = |segment| {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             // SAFETY: DXGI writes the result to the live structure.
             unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, segment, &mut info) }.ok()?;
             Some(info)
-        })
+        };
+        let local = query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        // Microsoft documents the non-local budget as always zero on UMA.
+        // Querying it adds no useful constraint and can make an otherwise
+        // valid local budget appear unavailable if the driver rejects it.
+        // Keep the non-local query even on UMA: under Proton, DXVK maps
+        // Vulkan memory heaps into DXGI segments by DEVICE_LOCAL heap flags,
+        // so a host-visible GTT heap may be reported as non-local despite
+        // native-Windows UMA documentation describing that segment as zero.
+        let non_local = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        [local, non_local]
+    }
+
+    /// Combines a required local segment with an optional non-local segment.
+    fn video_memory_values(
+        own: &DXGI_QUERY_VIDEO_MEMORY_INFO,
+        shared: Option<&DXGI_QUERY_VIDEO_MEMORY_INFO>,
+    ) -> [u64; 4] {
+        [
+            own.Budget,
+            own.CurrentUsage,
+            shared.map_or(0, |info| info.Budget),
+            shared.map_or(0, |info| info.CurrentUsage),
+        ]
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -11739,3 +11960,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+
+#[cfg(test)]
+mod prelude_pool_limit_tests {
+    use super::*;
+
+    #[test]
+    fn prelude_pool_limit_is_bounded_and_configurable() {
+        assert_eq!(prelude_keep_limit(None), 256);
+        assert_eq!(prelude_keep_limit(Some("32")), 32);
+        assert_eq!(prelude_keep_limit(Some("0")), 0);
+        assert_eq!(prelude_keep_limit(Some("9999")), 256);
+        assert_eq!(prelude_keep_limit(Some("invalid")), 256);
+    }
+}

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result};
 
@@ -13,10 +15,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::new_prefixed(converter, &[], input)
+    }
+
+    /// Identifies a conversion without concatenating a key prefix onto the
+    /// input. The hash is byte-for-byte identical to hashing `prefix` followed
+    /// by `input`, while the converter receives only the original input.
+    pub fn new_prefixed(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
+        h.update(prefix);
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -30,6 +40,9 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    /// Per-key gates prevent simultaneous misses from translating and
+    /// publishing the same expensive asset more than once.
+    inflight: Arc<Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>>,
 }
 
 impl Cache {
@@ -38,7 +51,10 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            inflight: Arc::default(),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -48,8 +64,43 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_prefixed(converter, &[], input)
+    }
+
+    /// Like get_or_convert, but hashes prefix before input without allocating
+    /// a combined input buffer. The converter receives input alone.
+    pub fn get_or_convert_prefixed(
+        &self,
+        converter: &dyn Converter,
+        prefix: &[u8],
+        input: &[u8],
+    ) -> Result<PathBuf> {
+        let key = CacheKey::new_prefixed(converter, prefix, input);
         let path = self.path_for(&key);
+        // Keep the common cache-hit path free of mutex acquisition.
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
+        let gate = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            // Do not let old, completed keys accumulate for the lifetime of
+            // the process. Active callers keep their gate alive.
+            inflight.retain(|_, gate| gate.strong_count() != 0);
+            match inflight.get(&key).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(Mutex::new(()));
+                    inflight.insert(key, Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        // Serialize only callers for this exact content key. Different
+        // shaders/assets still convert concurrently.
+        let _same_key = gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck after acquiring the gate: another worker may have filled
+        // this key while this caller was waiting.
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
@@ -134,6 +185,85 @@ mod tests {
         let b = cache.get_or_convert(&conv, b"abc").unwrap();
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn concurrent_misses_convert_the_same_key_once() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Arc::new(Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        });
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let conv = Arc::clone(&conv);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    // Keep the first converter active long enough for the other
+                    // callers to queue behind the same-key gate.
+                    let slow = SlowUpper { inner: &conv };
+                    cache.get_or_convert(&slow, b"shared shader").unwrap()
+                })
+            })
+            .collect();
+        let paths: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(paths.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    struct SlowUpper<'a> {
+        inner: &'a Upper,
+    }
+
+    impl Converter for SlowUpper<'_> {
+        fn id(&self) -> &'static str {
+            self.inner.id()
+        }
+
+        fn version(&self) -> u32 {
+            self.inner.version()
+        }
+
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.inner.runs.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn prefixed_key_matches_a_concatenated_key() {
+        let conv = Upper {
+            version: 7,
+            runs: AtomicUsize::new(0),
+        };
+        let joined = [b"prefix".as_slice(), b"payload"].concat();
+        assert_eq!(
+            CacheKey::new_prefixed(&conv, b"prefix", b"payload"),
+            CacheKey::new(&conv, &joined),
+        );
+    }
+
+    #[test]
+    fn prefixed_conversion_receives_only_the_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let path = cache
+            .get_or_convert_prefixed(&conv, b"key-prefix", b"payload")
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"PAYLOAD");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
 

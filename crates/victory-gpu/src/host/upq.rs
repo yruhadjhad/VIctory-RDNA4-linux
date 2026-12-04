@@ -71,7 +71,9 @@ struct Queue {
     free: Vec<Slot>,
 }
 
-// SAFETY: as `Slot`.
+// SAFETY: the queue and fence are free-threaded COM interfaces. Queue is
+// moved only as the value protected by QUEUE's mutex; send holds that mutex
+// while issuing work and the slot is returned only after its draw plan retires.
 unsafe impl Send for Queue {}
 
 /// `None` inside: none could be made (then nothing goes this way).
@@ -80,10 +82,43 @@ static QUEUE: Mutex<Option<Option<Queue>>> = Mutex::new(None);
 /// Since the last frame-rate line: submissions, bytes, copies sent this
 /// way; submissions that went as before because they were too big or
 /// something could not be made.
-pub(super) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(super) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Keep one small reusable slot; a large one-off upload buffer must not become
+/// an unbounded permanent host/GTT cache.
+const FREE_SLOTS: usize = 1;
+const KEEP_BOUNCE_BYTES: u64 = 64 << 20;
+
+fn keep_spare(free_slots: usize, bounce_bytes: Option<u64>) -> bool {
+    free_slots < FREE_SLOTS && bounce_bytes.is_none_or(|bytes| bytes <= KEEP_BOUNCE_BYTES)
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::keep_spare;
+
+    #[test]
+    fn spare_pool_keeps_one_slot_and_bounds_its_bounce_buffer() {
+        assert!(keep_spare(0, None));
+        assert!(keep_spare(0, Some(64 << 20)));
+        assert!(!keep_spare(0, Some((64 << 20) + 1)));
+        assert!(!keep_spare(1, Some(4 << 20)));
+    }
+}
+
+fn return_slot(q: &mut Queue, slot: Slot) {
+    let bounce_bytes = slot.bounce.as_ref().map(|b| b.1);
+    if keep_spare(q.free.len(), bounce_bytes) {
+        q.free.push(slot);
+    } else {
+        STATS[4].fetch_add(1, Relaxed);
+        STATS[5].fetch_add(bounce_bytes.unwrap_or(0), Relaxed);
+    }
+}
 
 fn make_queue(device: &ID3D12Device) -> Option<Queue> {
-    // SAFETY: plain object creation.
+    // SAFETY: device is the live host D3D12 device; the API initializes each
+    // returned COM interface before it is stored in Queue.
     let made = unsafe {
         (|| -> windows::core::Result<Queue> {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -108,7 +143,8 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
 }
 
 fn make_slot(device: &ID3D12Device) -> Option<Slot> {
-    // SAFETY: plain object creation.
+    // SAFETY: device is the live host D3D12 device; the allocator and list are
+    // created as a matched pair and the list is closed before it is returned.
     unsafe {
         (|| -> windows::core::Result<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
@@ -157,7 +193,7 @@ pub(super) unsafe fn send(
         let size = total.next_power_of_two().max(LEAST);
         slot.bounce = None;
         let Some(made) = host.uav_buffer(size) else {
-            q.free.push(slot);
+            return_slot(q, slot);
             STATS[3].fetch_add(1, Relaxed);
             return None;
         };
@@ -165,10 +201,10 @@ pub(super) unsafe fn send(
         slot.bounce = Some((made, size));
     }
     let (bounce, _) = slot.bounce.clone()?;
-    // SAFETY: the slot's last submission has run (it came back with its
-    // plan); the caller's for the buffers.
-    let recorded = unsafe {
-        (|| -> windows::core::Result<()> {
+    // SAFETY: the slot's previous drawing submission has completed (the
+    // slot returned to q.free with that plan), and the caller's buffers live.
+    let command_list = unsafe {
+        (|| -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
@@ -177,26 +213,54 @@ pub(super) unsafe fn send(
                 at += bytes.next_multiple_of(256);
             }
             slot.list.Close()?;
-            q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
-            q.sent += 1;
-            q.queue.Signal(&q.fence, q.sent)?;
-            Ok(())
+            windows::core::Interface::cast(&slot.list)
         })()
     };
-    if let Err(e) = recorded {
-        // (Nothing waits for a copy that was not sent.)
-        tracing::warn!(error = %e, "what goes up to copies in the card's memory could not go on the copy queue: as before");
-        q.free.push(slot);
-        STATS[3].fetch_add(1, Relaxed);
-        return None;
+    let command_list = match command_list {
+        Ok(list) => list,
+        Err(e) => {
+            // No command list was submitted, so returning this slot is safe.
+            tracing::warn!(error = %e, "what goes up to copies in the card's memory could not be recorded: as before");
+            return_slot(q, slot);
+            STATS[3].fetch_add(1, Relaxed);
+            return None;
+        }
+    };
+    // SAFETY: the command list is closed, belongs to this slot, and is
+    // submitted to the copy queue that owns the fence below.
+    unsafe { q.queue.ExecuteCommandLists(&[Some(command_list)]) };
+    let Some(next_fence) = q.sent.checked_add(1) else {
+        super::fail(format_args!("copy-queue fence counter overflow"));
+    };
+    q.sent = next_fence;
+    // SAFETY: q.queue and q.fence are the queue/fence pair created together.
+    if let Err(e) = unsafe { q.queue.Signal(&q.fence, q.sent) } {
+        // The list was already submitted. Without a successful signal there
+        // is no completion proof, so the slot must never return to q.free.
+        super::fail(format_args!("copy-queue submission {} could not be fenced ({e})", q.sent));
     }
-    // SAFETY: a fence of ours that the copy queue signals.
+    // SAFETY: drawing and the copy queue/fence are live host-owned queues.
     if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
-        // The drawing queue cannot be made to wait: wait here, so that
-        // what follows still finds the bytes.
+        // The drawing queue cannot be made to wait: wait on the CPU before
+        // recording any draw-side read of the bounce buffer.
         tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-        // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+        // SAFETY: a null event makes SetEventOnCompletion block until q.sent.
+        if let Err(wait_error) = unsafe {
+            q.fence.SetEventOnCompletion(
+                q.sent,
+                windows::Win32::Foundation::HANDLE::default(),
+            )
+        } {
+            super::fail(format_args!("CPU fallback could not wait for copy-queue fence {} ({wait_error})", q.sent));
+        }
+        // SAFETY: a plain query of the queue's own fence.
+        let completed = unsafe { q.fence.GetCompletedValue() };
+        if !super::fence_completed(q.sent, completed) {
+            super::fail(format_args!(
+                "copy-queue CPU fallback returned before fence {} completed (completed {completed})",
+                q.sent
+            ));
+        }
     }
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
@@ -213,18 +277,21 @@ pub(super) unsafe fn send(
 pub(super) fn give_back(slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
-        q.free.push(slot);
+        return_slot(q, slot);
     }
 }
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
-    let [subs, bytes, copies, before] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
-    if subs + before > 0.0 {
+    let [subs, bytes, copies, before, dropped, dropped_bytes] =
+        [0, 1, 2, 3, 4, 5].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    if subs + before + dropped > 0.0 {
         tracing::info!(
             "copies in the card's memory brought up on a copy queue per frame (VICTORY_UP_QUEUE): {subs:.1} submissions, \
-             {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with)",
-            bytes / 1048576.0
+             {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with); \
+             {dropped:.1} free slots dropped, {:.1} MB of bounce buffers released",
+            bytes / 1048576.0,
+            dropped_bytes / 1048576.0
         );
     }
 }

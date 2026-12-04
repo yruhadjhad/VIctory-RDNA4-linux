@@ -83,21 +83,23 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
+        // SAFETY: the code buffer and root signature remain alive through
+        // pipeline creation; the descriptor owns a temporary COM reference.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: code.as_ptr().cast(),
                         BytecodeLength: code.len(),
                     },
                     ..Default::default()
-                })
-                .ok()?;
+                };
+            let made = host.device.CreateComputePipelineState(&desc);
+            // SAFETY: release the temporary COM reference stored in this
+            // ManuallyDrop union field after the API has copied its pointer.
+            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+            let pso: ID3D12PipelineState = made.ok()?;
             name(&pso, || "victory: changed words sent to the card".into());
             Some(Pass { root, pso })
         }
@@ -112,15 +114,35 @@ pub(super) struct Memory {
     size: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
+// SAFETY: the resource is a free-threaded COM object and its persistent
+// mapping remains valid while the resource is owned. SPARE's mutex gives the
+// mapping one owner at a time; CPU writes are partitioned into disjoint ranges,
+// and it is not rewritten after submission until the fence-retired Memory is
+// taken from SPARE for a later submission.
 unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+fn kept_limit(on_card: bool, limited_host: bool) -> u64 {
+    if on_card || limited_host { 256 << 20 } else { 768 << 20 }
+}
+
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    kept_limit(on_card(), crate::residency::limited_host_ram())
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::kept_limit;
+
+    #[test]
+    fn limited_host_ram_keeps_a_smaller_shadow_send_pool() {
+        assert_eq!(kept_limit(false, true), 256 << 20);
+        assert_eq!(kept_limit(true, false), 256 << 20);
+        assert_eq!(kept_limit(false, false), 768 << 20);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

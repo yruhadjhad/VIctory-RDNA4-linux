@@ -25,6 +25,39 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+/// Owns a temporary COM reference while a D3D12 copy call borrows its location.
+struct CopyLocation(D3D12_TEXTURE_COPY_LOCATION);
+
+impl std::ops::Deref for CopyLocation {
+    type Target = D3D12_TEXTURE_COPY_LOCATION;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl Drop for CopyLocation {
+    fn drop(&mut self) {
+        // SAFETY: pResource was initialized with exactly one cloned COM ref.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.0.pResource) };
+    }
+}
+
+impl CopyLocation {
+    fn subresource(resource: &ID3D12Resource, index: u32) -> Self {
+        Self(D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        })
+    }
+
+    fn footprint(resource: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> Self {
+        Self(D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        })
+    }
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -71,6 +104,9 @@ pub(crate) struct Staging {
     /// only when `!uploaded || dirty`.
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// Greatest host submission fence value whose prelude reads this buffer.
+    /// A new version is not reusable until this value has completed.
+    last_submission: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -126,10 +162,12 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
-// SAFETY: the staging mapping is written only at submission, under
-// `last`'s lock; the title memory is only read.
+// SAFETY: the mapped buffer moves with Staging and outlives its data
+// pointer. The staging lease is granted only to the sole Arc owner after the
+// last submission completes; the title-memory source is only read.
 unsafe impl Send for Staging {}
-// SAFETY: as above.
+// SAFETY: the map may share an Arc, but staging_is_exclusive prevents a second
+// writer while any list owns it, and the last mutex serializes refresh state.
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
@@ -150,9 +188,11 @@ struct Through {
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
-// SAFETY: a device-local buffer only lists record copies with.
+// SAFETY: the D3D12 resource is a free-threaded COM object and immutable
+// footprint metadata moves with it.
 unsafe impl Send for Through {}
-// SAFETY: as above.
+// SAFETY: footprint metadata is immutable after construction; GPU access to
+// the shared scratch buffer is serialized by the host's single drawing queue.
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
@@ -287,21 +327,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
+    let part = |texture: &ID3D12Resource, index: usize| {
+        CopyLocation::subresource(texture, index as u32)
     };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+        CopyLocation::footprint(&through.buffer, *row)
     };
     let (common, read, written) = (
         D3D12_RESOURCE_STATE_COMMON,
@@ -317,13 +347,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .CopyTextureRegion(&*rows(of_written), 0, 0, 0, &*part(from, index), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                .CopyTextureRegion(&*part(to, index), 0, 0, 0, &*rows(of_read), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
@@ -550,17 +580,25 @@ pub(crate) fn host_written(resource: This) {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
-    // Diagnostics (run 177): where its title memory is, for placed views
-    // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if !new {
+        return;
+    }
+    // Do resource lookup without the metadata lock: resource teardown can
+    // itself need that lock. Recheck membership before publishing so a
+    // concurrent forget cannot leave stale address metadata behind.
+    if let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.as_ref().is_some_and(|set| set.contains(&(resource as usize))) {
+                return;
+            }
+            let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            by_resource.get_or_insert_with(HashMap::new).insert(resource as usize, at as u64);
+            by_address.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
 }
@@ -570,6 +608,20 @@ pub(crate) fn host_written(resource: This) {
 /// format).
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+/// Reverse index for O(log n) removal from HOST_WRITTEN_AT on resource release.
+static HOST_WRITTEN_BY_RESOURCE: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+fn remove_host_written_at(
+    by_resource: &mut HashMap<usize, u64>,
+    by_address: &mut std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
+    resource: usize,
+) {
+    if let Some(address) = by_resource.remove(&resource)
+        && by_address.get(&address).is_some_and(|entry| entry.5 == resource)
+    {
+        by_address.remove(&address);
+    }
+}
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -628,9 +680,13 @@ pub(crate) fn forget(resource: usize) {
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
-    // Its memory may be given to other textures now (run 177: most of the
-    // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // Keep the set lock until the reverse-index removal completes; host_written
+    // takes the same lock order before publishing any new address entry.
+    let mut by_resource = HOST_WRITTEN_BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by_address = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(by_resource) = by_resource.as_mut() {
+        remove_host_written_at(by_resource, &mut by_address, resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -749,7 +805,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
+    if ahead::listed(&copy) {
+        // The copy queue has completed this upload, or still owns the
+        // pending upload. Do not record a competing graphics-list copy.
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
@@ -881,7 +941,10 @@ impl PreludeUpload {
     /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
-    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList, submission: u64) {
+        // Publish the exact submission fence value before recording any GPU
+        // read. The list retains this Staging until its fence has completed.
+        self.staging.last_submission.fetch_max(submission, std::sync::atomic::Ordering::Release);
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
@@ -894,17 +957,17 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
+            let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+                // Owned temporary COM reference; CopyLocation releases it after recording.
+                pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
                 },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+            });
+            let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+                // Owned temporary COM reference; CopyLocation releases it after recording.
+                pResource: std::mem::ManuallyDrop::new(Some(self.staging.buffer.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -912,9 +975,9 @@ impl PreludeUpload {
                         ..*footprint
                     },
                 },
-            };
+            });
             // SAFETY: an open prelude list; both locations name live resources.
-            unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { cmd_list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
         }
     }
 }
@@ -955,20 +1018,20 @@ fn prefill_levels(
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
     host_list.keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
+        let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+            // Owned temporary COM reference; CopyLocation releases it after recording.
+            pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+        });
+        let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+            // Owned temporary COM reference; CopyLocation releases it after recording.
+            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
+        });
         // SAFETY: an open list; both locations name live resources.
-        unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { cmd_list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
@@ -1021,20 +1084,20 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     for (i, footprint) in footprints.iter().enumerate() {
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
+        let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+            // Owned temporary COM reference; CopyLocation releases it after recording.
+            pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above; the list holds the buffer until it is reset.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+        });
+        let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+            // Owned temporary COM reference; CopyLocation releases it after recording.
+            pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
+        });
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
     }
 }
 
@@ -1089,20 +1152,20 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
             };
             // SAFETY: a mapped buffer of `bytes` bytes, just made.
             unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
+            let to = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+                // Owned temporary COM reference; CopyLocation releases it after recording.
+                pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above; the list holds the buffer until it is reset.
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            });
+            let from = CopyLocation(D3D12_TEXTURE_COPY_LOCATION {
+                // Borrowed COM pointer; the host list retains the buffer until its fence retires.
+                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-            };
+            });
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list.CopyTextureRegion(&*to, 0, 0, 0, &*from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the
@@ -1888,6 +1951,19 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// A staging allocation may be rewritten only when the global staging table
+/// is its sole owner AND its last recorded GPU read has reached the host
+/// fence. The Arc condition protects recording and in-flight list ownership;
+/// the monotonic fence token is an independent guard against accidentally
+/// releasing a list reference before its submission has completed.
+fn staging_is_exclusive<T>(
+    staging: &Arc<T>,
+    last_submission: u64,
+    completed_submission: u64,
+) -> bool {
+    Arc::strong_count(staging) == 1 && completed_submission >= last_submission
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -1899,6 +1975,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
+        && staging_is_exclusive(
+            s,
+            s.last_submission.load(std::sync::atomic::Ordering::Acquire),
+            crate::host::submissions().1,
+        )
     {
         return Some(s.clone());
     }
@@ -1989,6 +2070,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        last_submission: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -2002,7 +2084,63 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 
 #[cfg(test)]
 mod title_memory_tests {
-    use super::with_title;
+    use super::{staging_is_exclusive, with_title};
+
+    /// A list-held staging Arc is an exclusive-use lease: a second list
+    /// cannot reuse the allocation until the first list is reset after its
+    /// GPU submission completes. A separate version remains independent.
+    #[test]
+    fn staging_versions_are_not_reused_while_lists_own_them() {
+        let shared = std::sync::Arc::new(());
+        assert!(staging_is_exclusive(&shared, 0, 0), "unused table entry may be reused");
+
+        let first_list = std::sync::Arc::clone(&shared);
+        assert!(!staging_is_exclusive(&shared, 0, 0), "first list owns the slice");
+
+        let second_version = std::sync::Arc::new(());
+        let second_list = std::sync::Arc::clone(&second_version);
+        assert!(!staging_is_exclusive(&second_version, 0, 0), "second list owns a distinct slice");
+        assert!(!std::sync::Arc::ptr_eq(&shared, &second_version));
+
+        drop(first_list);
+        assert!(staging_is_exclusive(&shared, 7, 7), "reuse after the list reset and fence completion");
+        assert!(!staging_is_exclusive(&shared, 8, 7), "fence-incomplete versions remain unavailable");
+        assert!(staging_is_exclusive(&shared, 8, 8), "reuse after the exact fence value completes");
+        drop(second_list);
+        assert!(staging_is_exclusive(&second_version, 0, 0));
+    }
+
+    #[test]
+    fn concurrent_lists_cannot_reuse_an_in_flight_staging_version() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let shared = Arc::new(());
+        let first_list = Arc::clone(&shared);
+        let gate = Arc::new(Barrier::new(2));
+        let worker_gate = Arc::clone(&gate);
+        let worker = thread::spawn(move || {
+            worker_gate.wait();
+            assert!(
+                !staging_is_exclusive(&first_list, 41, 40),
+                "the first list's in-flight fence prevents reuse"
+            );
+        });
+
+        gate.wait();
+        assert!(
+            !staging_is_exclusive(&shared, 41, 40),
+            "the table cannot mutate bytes while another list owns them"
+        );
+        let second_version = Arc::new(());
+        let second_list = Arc::clone(&second_version);
+        assert!(!Arc::ptr_eq(&shared, &second_version));
+        assert!(!staging_is_exclusive(&second_version, 42, 41));
+
+        worker.join().expect("staging lease check thread");
+        drop(second_list);
+        assert!(staging_is_exclusive(&shared, 41, 41));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
@@ -2418,5 +2556,28 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod host_written_index_tests {
+    use super::*;
+
+    #[test]
+    fn removing_old_resource_preserves_replacement_at_reused_address() {
+        let mut by_resource = HashMap::from([(1usize, 0x1000u64), (2usize, 0x1000u64)]);
+        let mut by_address = std::collections::BTreeMap::from([(
+            0x1000u64,
+            (64, 4, 4, 1, 1, 2usize),
+        )]);
+
+        remove_host_written_at(&mut by_resource, &mut by_address, 1);
+        assert!(!by_resource.contains_key(&1));
+        assert_eq!(by_resource.get(&2), Some(&0x1000));
+        assert_eq!(by_address.get(&0x1000).map(|entry| entry.5), Some(2));
+
+        remove_host_written_at(&mut by_resource, &mut by_address, 2);
+        assert!(by_address.is_empty());
     }
 }

@@ -578,6 +578,11 @@ pub(crate) struct State {
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// Primitive topology last sent to this host command list.
+    host_topology: Option<u32>,
+    /// Root-constant payloads last sent, graphics and compute respectively.
+    /// Entries are keyed by root parameter; their Vec capacity is reused.
+    root_constants: [Vec<(u32, Vec<u32>)>; 2],
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// whether a topology was set, the render target and depth handles, the
@@ -645,6 +650,183 @@ impl Drop for State {
     fn drop(&mut self) {
         self.dynamic_slab = None;
         crate::descriptor::release_dynamic_batch(&self.dynamic);
+    }
+}
+
+struct FrameUploadBudget {
+    frame: u64,
+    spent: AtomicU64,
+}
+
+impl FrameUploadBudget {
+    fn reserve(
+        self: &std::sync::Arc<Self>,
+        limit: u64,
+        bytes: u64,
+    ) -> Option<FrameUploadReservation> {
+        let mut spent = self.spent.load(Ordering::Acquire);
+        loop {
+            let Some(next) = spent.checked_add(bytes) else {
+                UPLOAD_BUDGET_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            if next > limit {
+                UPLOAD_BUDGET_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match self.spent.compare_exchange_weak(
+                spent,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FrameUploadReservation {
+                        budget: self.clone(),
+                        bytes,
+                        committed: false,
+                    });
+                }
+                Err(actual) => spent = actual,
+            }
+        }
+    }
+}
+
+struct FrameUploadReservation {
+    budget: std::sync::Arc<FrameUploadBudget>,
+    bytes: u64,
+    committed: bool,
+}
+
+impl FrameUploadReservation {
+    /// Keep the actual uploaded bytes and return any conservative overestimate.
+    /// Returns true if the actual upload exceeded its preflight reservation.
+    fn commit(mut self, actual: u64) -> bool {
+        let exceeded = actual > self.bytes;
+        if actual < self.bytes {
+            self.budget
+                .spent
+                .fetch_sub(self.bytes - actual, Ordering::AcqRel);
+        } else if exceeded {
+            // The upload has already been recorded; account for the full work
+            // even if a future estimate needs to be made more conservative.
+            UPLOAD_BUDGET_OVERRUN_BYTES.fetch_add(actual - self.bytes, Ordering::Relaxed);
+            self.budget
+                .spent
+                .fetch_add(actual - self.bytes, Ordering::AcqRel);
+        }
+        self.committed = true;
+        exceeded
+    }
+}
+
+impl Drop for FrameUploadReservation {
+    fn drop(&mut self) {
+        if !self.committed && self.bytes != 0 {
+            self.budget.spent.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+static FRAME_UPLOAD_BUDGET: std::sync::Mutex<Option<std::sync::Arc<FrameUploadBudget>>> =
+    std::sync::Mutex::new(None);
+static UPLOAD_BUDGET_REJECTED: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_BUDGET_OVERRUN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Per-frame admission telemetry, called from the host's periodic line.
+pub(crate) fn upload_budget_line() {
+    let (frame, spent) = {
+        let current = FRAME_UPLOAD_BUDGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        current
+            .as_ref()
+            .map(|budget| (budget.frame, budget.spent.load(Ordering::Acquire)))
+            .unwrap_or((0, 0))
+    };
+    let rejected = UPLOAD_BUDGET_REJECTED.swap(0, Ordering::Relaxed);
+    let overrun = UPLOAD_BUDGET_OVERRUN_BYTES.swap(0, Ordering::Relaxed);
+    if spent > 0 || rejected > 0 || overrun > 0 {
+        tracing::info!(
+            frame,
+            spent_mib = spent >> 20,
+            rejected_reservations = rejected,
+            overrun_mib = overrun >> 20,
+            "texture staging frame-budget admission"
+        );
+    }
+}
+
+/// Get the shared counter for this frame. Older recording threads cannot
+/// roll the global frame backwards; their reservations stay attached to the
+/// old Arc and can only roll back that old counter.
+fn frame_upload_budget(frame: u64) -> Option<std::sync::Arc<FrameUploadBudget>> {
+    let mut current = FRAME_UPLOAD_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match current.as_ref() {
+        Some(budget) if budget.frame > frame => None,
+        Some(budget) if budget.frame == frame => Some(budget.clone()),
+        _ => {
+            let budget = std::sync::Arc::new(FrameUploadBudget {
+                frame,
+                spent: AtomicU64::new(0),
+            });
+            *current = Some(budget.clone());
+            Some(budget)
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_upload_budget_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_reservations_never_exceed_the_frame_limit() {
+        let budget = Arc::new(FrameUploadBudget {
+            frame: 1,
+            spent: AtomicU64::new(0),
+        });
+        let held = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..128 {
+                let budget = budget.clone();
+                let held = &held;
+                scope.spawn(move || {
+                    if let Some(reservation) = budget.reserve(64, 1) {
+                        held.lock().unwrap().push(reservation);
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.spent.load(Ordering::Acquire), 64);
+        assert_eq!(held.lock().unwrap().len(), 64);
+        drop(held);
+        assert_eq!(budget.spent.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rollback_commit_and_frame_replacement_are_isolated() {
+        let old = Arc::new(FrameUploadBudget {
+            frame: 7,
+            spent: AtomicU64::new(0),
+        });
+        let reservation = old.reserve(100, 80).unwrap();
+        assert!(old.reserve(100, 21).is_none());
+        assert!(!reservation.commit(40));
+        assert_eq!(old.spent.load(Ordering::Acquire), 40);
+
+        let pending = old.reserve(100, 30).unwrap();
+        let new = Arc::new(FrameUploadBudget {
+            frame: 8,
+            spent: AtomicU64::new(0),
+        });
+        drop(pending);
+        assert_eq!(old.spent.load(Ordering::Acquire), 40);
+        assert_eq!(new.spent.load(Ordering::Acquire), 0);
     }
 }
 
@@ -1064,6 +1246,38 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Returns true when root constants differ from the values last recorded
+/// on this host command list. Capacity is retained across updates.
+fn root_constants_changed(cache: &mut Vec<(u32, Vec<u32>)>, param: u32, values: &[u32]) -> bool {
+    if let Some((_, previous)) = cache.iter_mut().find(|(slot, _)| *slot == param) {
+        if previous.as_slice() == values {
+            return false;
+        }
+        previous.clear();
+        previous.extend_from_slice(values);
+        return true;
+    }
+    cache.push((param, values.to_vec()));
+    true
+}
+
+#[cfg(test)]
+mod root_state_tests {
+    use super::root_constants_changed;
+
+    #[test]
+    fn root_constants_only_change_when_the_payload_changes() {
+        let mut cache = Vec::new();
+        assert!(root_constants_changed(&mut cache, 3, &[1, 2, 3]));
+        assert!(!root_constants_changed(&mut cache, 3, &[1, 2, 3]));
+        assert!(root_constants_changed(&mut cache, 3, &[1, 2, 4]));
+        assert!(root_constants_changed(&mut cache, 5, &[1, 2, 4]));
+        assert!(!root_constants_changed(&mut cache, 5, &[1, 2, 4]));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[0].1, [1, 2, 4]);
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1247,11 +1461,15 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.host_topology = Some(host);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1262,6 +1480,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_constants[1].clear();
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
     }
@@ -1412,12 +1631,18 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if self.viewports == viewports {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.scissors == rects {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if scissor_test() {
@@ -1437,17 +1662,28 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
+        let next = factor.copied();
+        if self.blend == next {
+            return;
+        }
+        self.blend = next;
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
+        let next = [min, max];
+        if self.depth_bounds == Some(next) {
+            return;
+        }
+        self.depth_bounds = Some(next);
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -1466,6 +1702,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_constants = [Vec::new(), Vec::new()];
+        self.host_topology = None;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -1822,6 +2060,7 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            self.root_constants[usize::from(compute)].clear();
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1908,12 +2147,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if root_constants_changed(&mut self.root_constants[usize::from(compute)], param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -2493,12 +2734,10 @@ impl State {
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
+        let Some(frame_budget) = frame_upload_budget(frame) else {
+            return;
+        };
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -2537,6 +2776,10 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
+        // The pass budget includes queue traversal and scheduling, not only
+        // the texture uploads selected after the census. A large descriptor
+        // backlog must not silently sit outside the configured CPU time cap.
+        let began = std::time::Instant::now();
         let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
@@ -2602,7 +2845,10 @@ impl State {
         // (Not `most`: that is the longest wait between looks, used below.)
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
             Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
+                (
+                    std::time::Duration::from_millis(ms),
+                    frame_budget.spent.load(Ordering::Acquire).saturating_add(bytes),
+                )
             }
             None => (span, per_frame),
         };
@@ -2621,11 +2867,10 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            if began.elapsed() > span {
                 served = false;
                 break;
             }
@@ -2892,6 +3137,24 @@ impl State {
                 }
                 continue;
             }
+            // Reserve the conservative byte span before staging or recording
+            // any copy work. The final Staging.read count reconciles this bound.
+            let upload_reservation = if tabled {
+                None
+            } else {
+                let Some((_, span_bytes)) = crate::texture::title_span(resource, first) else {
+                    served = false;
+                    break;
+                };
+                // Staging.read covers the full selected mip span even when
+                // some title pages are absent; those pages are zero-filled.
+                let estimate = span_bytes;
+                let Some(reservation) = frame_budget.reserve(bytes_at_most, estimate) else {
+                    served = false;
+                    break;
+                };
+                Some(reservation)
+            };
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
@@ -2999,7 +3262,15 @@ impl State {
                 None
             };
             crate::texture::unstage(resource);
-            SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if let Some(reservation) = upload_reservation
+                && reservation.commit(bytes)
+            {
+                tracing::warn!(
+                    slot = index,
+                    actual_bytes = bytes,
+                    "texture upload exceeded its preflight frame-budget reservation"
+                );
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;

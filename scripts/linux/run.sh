@@ -11,7 +11,8 @@
 #                  (Wine bug 60868): with the stock one, loading and the frame are about twice as slow here.
 #   WINEPREFIX     a Proton/Wine prefix [$HOME/Games/victory-prefix]
 #   SETTINGS=0     skip settings.sh
-   GAMESCOPE=0     run without Gamescope (keeps the same Wine and graphics environment)
+#   GAMESCOPE=0    run without Gamescope (keeps the same Wine and graphics environment)
+#   VICTORY_CONSOLE=series-x|series-s  console model presented to the title [series-x]
 #   GAMESCOPE_W/H  the size the game renders at [1600x900]
 #   GAMESCOPE_MODE windowed (a normal, movable window) | borderless | fullscreen [windowed]
 #   GAMESCOPE_OUT_W/H  the window or screen size [the render size]; e.g. 2560x1440 with fullscreen
@@ -47,6 +48,12 @@ if [ "${SETTINGS:-1}" = 1 ]; then
     set +a
 fi
 
+VICTORY_CONSOLE="${VICTORY_CONSOLE:-series-x}"
+case "$VICTORY_CONSOLE" in
+    series-x|series-s) ;;
+    *) echo "VICTORY_CONSOLE must be series-x or series-s" >&2; exit 2 ;;
+esac
+
 export WINEDEBUG="${WINEDEBUG:--all}"
 # Native D3D12 (vkd3d-proton) and Microsoft's compiler: Wine's builtin d3dcompiler refuses VIctory's helper
 # shaders (E5005), which drops every indirect draw (Belobug/VIctory-Belobug-AMD#183).
@@ -81,11 +88,12 @@ esac
 
 cd "$VICTORY_DIR"
 echo "[run] Proton: $PROTON_DIR"
+echo "[run] console model: $VICTORY_CONSOLE"
 if [ "${GAMESCOPE:-1}" = 0 ]; then
     echo "[run] Gamescope disabled; launching with the same Proton Wine environment"
-    exec "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console series-x "$@"
+    exec "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console "$VICTORY_CONSOLE" "$@"
 else
     echo "[run] gamescope $GAMESCOPE_MODE: ${gs[*]}"
     exec gamescope "${gs[@]}" -- \
-        "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console series-x "$@"
+        "$WINE_BIN" ./victory.exe run "$TITLE_EXE" --execute --console "$VICTORY_CONSOLE" "$@"
 fi
